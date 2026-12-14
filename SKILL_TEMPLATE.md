@@ -1,5 +1,5 @@
 ---
-# Copy this file to the appropriate category directory and fill in all fields.
+# Copy this file to skills/<category>-<skill-name>/SKILL.md and fill in all fields.
 title: "Short, Specific Skill Title"
 category: systems          # systems | software | containers | jobs | storage | networking | ai-tools | iri | agents
 systems:

@@ -7,7 +7,8 @@ you need to know to add a new skill or update an existing one.
 
 ## Quick Start
 
-1. Copy `SKILL_TEMPLATE.md` to the appropriate category directory (e.g., `jobs/my-new-skill.md`).
+1. Copy `SKILL_TEMPLATE.md` to `skills/<category>-<skill-name>/SKILL.md`
+   (for example, `skills/jobs-my-new-skill/SKILL.md`).
 2. Fill in all frontmatter fields and body sections.
 3. Install the pre-commit hook (see below).
 4. Run `python scripts/build_registry.py` to regenerate the registry.

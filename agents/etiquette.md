@@ -111,5 +111,5 @@ time.sleep(5)   # let output files settle before reading
 ## See Also
 
 - [Agent Safety Guidelines](safety.md) — Security and destructive operation guidelines
-- [Aurora System Overview](../systems/aurora/overview.md) — Aurora system constraints
-- [Polaris System Overview](../systems/polaris/overview.md) — Polaris system constraints
+- [Aurora System Overview](../skills/systems-aurora-overview/SKILL.md) — Aurora system constraints
+- [Polaris System Overview](../skills/systems-polaris-overview/SKILL.md) — Polaris system constraints

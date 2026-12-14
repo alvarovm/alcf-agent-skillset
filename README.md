@@ -43,8 +43,8 @@ skills. Each skill title links directly to its source file.
 
 ## How to Contribute
 
-1. **Copy** `SKILL_TEMPLATE.md` to the appropriate category directory
-   (e.g., `jobs/my-new-skill.md`).
+1. **Copy** `SKILL_TEMPLATE.md` to a skill folder named with its category prefix
+   (for example, `skills/jobs-my-new-skill/SKILL.md`).
 2. **Fill in** all frontmatter fields and body sections. See `CONTRIBUTING.md`
    for detailed requirements.
 3. **Install** the pre-commit hook (see below).
@@ -91,7 +91,7 @@ inaccuracies, please update the skill and submit a PR.
 ## Repository Layout
 
 ```
-alcf-agent-skills/
+alcf-agent-skillset/
   README.md               -- this file
   CONTRIBUTING.md          -- contribution guide
   SKILL_TEMPLATE.md        -- copy-and-fill template for new skills
@@ -104,13 +104,10 @@ alcf-agent-skills/
       build-registry.yml   -- CI workflow to verify registry freshness
     hooks/
       pre-commit           -- pre-commit hook for local development
-  systems/                 -- system architecture and configuration skills
-  software/                -- modules, frameworks, and installation skills
-  containers/              -- container build and run skills
-  jobs/                    -- PBS job submission and template skills
-  storage/                 -- file system and data transfer skills
-  networking/              -- SSH, tunneling, and proxy skills
-  ai-tools/                -- AI tooling and inference skills
-  iri/                     -- Integrated Research Infrastructure skills
-  agents/                  -- agent behavioral rules and conventions
+  skills/
+    <category>-<skill-name>/SKILL.md
+    jobs-alcf-remote-bash/
+      SKILL.md
+      remote_bash.py
+  agents/                  -- agent behavioral rules and conventions (not reorganized)
 ```

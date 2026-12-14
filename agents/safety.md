@@ -102,6 +102,6 @@ fi
 ## See Also
 
 - [Agent Etiquette on ALCF Systems](etiquette.md) — Operational etiquette and courtesy rules
-- [IRI API Fundamentals](../iri/api-fundamentals.md) — IRI API credential handling
-- [Aurora System Overview](../systems/aurora/overview.md) — Aurora-specific constraints
-- [Polaris System Overview](../systems/polaris/overview.md) — Polaris-specific constraints
+- [IRI API Fundamentals](../skills/iri-api-fundamentals/SKILL.md) — IRI API credential handling
+- [Aurora System Overview](../skills/systems-aurora-overview/SKILL.md) — Aurora-specific constraints
+- [Polaris System Overview](../skills/systems-polaris-overview/SKILL.md) — Polaris-specific constraints
