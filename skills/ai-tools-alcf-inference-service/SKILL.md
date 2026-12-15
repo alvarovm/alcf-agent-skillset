@@ -10,87 +10,60 @@ tags:
   - openai-api
   - globus-auth
 description: >
-  Use the ALCF Inference Service (Cloudflare-hosted OpenAI-compatible API) from
-  any harness. Covers discovering live endpoints/models, Globus token auth via
-  alcf-tokens, and adding the service to your harness's model configuration.
-  Load when routing any agent harness through ALCF-hosted models.
+  Use when routing an agent harness through ALCF Inference Endpoints, discovering
+  compatible models and endpoints, or troubleshooting inference authentication.
 last_verified: "2026-11"
 ---
 
 ## Purpose
 
-The ALCF Inference Service exposes OpenAI-compatible LLM inference behind a Cloudflare gateway reachable from any network (no VPN/shim required). This skill tells any agent — Hermes, OpenClaw, or other — how to discover the current endpoints and models, obtain a Globus token, and add the service to its own harness configuration by honoring that harness's config format.
+The ALCF Inference Service provides API access to models running on ALCF hardware. It is reachable over the internet and supports multiple API protocols depending on the cluster and model. This skill covers discovering a compatible endpoint, authenticating, and configuring a harness such as Hermes or OpenClaw.
 
 ## Prerequisites
 
-- An ALCF account with Globus Auth linked to the `inference` scope.
-- `alcf-tokens` CLI (`pip install alcf-tokens`; run `alcf-tokens login` for initial Globus browser flow; provides `get-token`, `test-token`, `list-services`).
-- Network egress to `https://inference-api.alcf.anl.gov` (public Cloudflare endpoint).
-- Your agent harness installed — you will need to locate its model/provider config file.
+- A Globus identity using a [supported identity provider](https://docs.alcf.anl.gov/services/inference-endpoints/#supported-identity-providers) and authorized for inference. An ALCF account is not listed as a general inference prerequisite; [batch processing](https://docs.alcf.anl.gov/services/inference-endpoints/batch/) has additional account, allocation, and data-access requirements.
+- `alcf-tokens` and `alcf-ai` installed; see the [installation guide](https://docs.alcf.anl.gov/services/inference-endpoints/alcf-ai/#installation). Authenticate with `alcf-tokens login inference`.
+- Network access to `https://inference-api.alcf.anl.gov` and an installed agent harness.
 
 ## Key Facts
 
-- **Base URL pattern (verify live, do not hard-code from docs):** `https://inference-api.alcf.anl.gov/.../api/v1` — fronted by Cloudflare, reachable from any network. The exact path suffix varies by resource (e.g., `/resource_server/<name>/api/v1` vs `/<name>/vllm/v1` for some hosts). Always confirm the current path by querying live rather than copying a table.
-- **Discover available services and models — do not hard-code a model list:**
-  ```bash
-  # 1. Which resource servers exist right now?
-  alcf-tokens list-services
-  # 2. For each base URL you intend to use, list its current models:
-  TOKEN=$(alcf-tokens get-token inference)
-  curl -s https://inference-api.alcf.anl.gov/resource_server/<name>/api/v1/models \
-    -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
-  # If /models 404s, try the alternate suffix noted for that resource (e.g., /vllm/v1)
-  ```
-  Model IDs and availability change over time — use the `id` fields returned above when configuring your harness, not a table copied from documentation. A known primary example is `muse-spark-bf16` (historically on Minerva/Tara), but always verify it still appears in the live list before use.
-- **Auth — Globus token via `alcf-tokens` CLI:** tokens are obtained with `alcf-tokens get-token inference`, are ~91 characters, and can be validated with `alcf-tokens test-token inference`. Send as `Authorization: Bearer $TOKEN`. Tokens expire — re-mint with `get-token` as needed.
-- **Add the endpoint to your harness — honor its config format:** harnesses store providers differently (Hermes `custom_providers` list vs `providers` map, OpenClaw `models` array, etc.). Do not paste a Hermes YAML snippet into an OpenClaw config (or vice versa). Instead:
-  1. Locate your harness's config file (e.g., `hermes config path`, `~/.config/openclaw/config.yaml`, or `your-harness --help`).
-  2. Inspect its existing entries to learn which keys it honors for URL/auth (`base_url`/`url`/`api`, `key_env`/`api_key`/`key_cmd`, `api_mode`, `models`).
-  3. Add a new entry that mirrors that existing style, using the live base URL and model IDs you discovered above, and referencing your token via an env-var or command reference — not a pasted static token.
-  4. Ensure your harness process inherits the env var (see Pitfalls).
+- **Discover endpoints and models:** Use `alcf-ai ls-endpoints` and `alcf-ai ls-models <cluster>` as shown below. `alcf-tokens` manages authentication, not discovery of inference clusters. Model availability and IDs change; use the current results rather than a copied model table.
+- **Match the harness and model:** Check the selected model's advertised API protocols, streaming, tool calling, context window, and input types. Chat Completions, Responses, and Messages are distinct; a successful chat probe does not establish compatibility with every harness. See [model capabilities](https://docs.alcf.anl.gov/services/inference-endpoints/models/#model-capabilities) and [agent configuration](https://docs.alcf.anl.gov/services/inference-endpoints/agents/).
+- **Choose the correct base URL:** The URL depends on the selected cluster and backend. Discover it or consult [available clusters](https://docs.alcf.anl.gov/services/inference-endpoints/#available-clusters); do not assume every cluster uses the same path or API protocol.
+- **Authenticate:** `alcf-tokens get-token inference` retrieves a cached token and refreshes it when needed; `alcf-tokens test-token inference` can check it. Send it as a bearer token. A token copied into an environment variable does not update automatically when the cache refreshes.
+- **Configure the harness in its native format:** Locate and inspect its existing provider configuration and documentation. Add the discovered base URL and model ID using the harness's supported URL, authentication, and API-mode keys. Prefer a supported token helper; otherwise use an environment variable and refresh it before launching the harness. Do not paste a token into configuration.
 
 ## Examples
 
-### 1. Discover live services and models (harness-agnostic)
+### 1. Discover endpoints and models
 
 ```bash
-# Which services are configured in alcf-tokens?
-alcf-tokens list-services
-
-# Mint a token and list models for a candidate endpoint
-TOKEN=$(alcf-tokens get-token inference)
-echo "token len ${#TOKEN} (expect ~91)"
-
-for base in \
-  https://inference-api.alcf.anl.gov/resource_server/tara/api/v1 \
-  https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1 \
-  https://inference-api.alcf.anl.gov/resource_server/metis/api/v1 \
-  https://inference-api.alcf.anl.gov/resource_server/sophia/vllm/v1; do
-  echo "--- $base ---"
-  curl -s "$base/models" -H "Authorization: Bearer $TOKEN" | python3 -c "import sys,json;d=json.load(sys.stdin);print([m['id'] for m in d.get('data',[])][:5])"
-done
+alcf-tokens login inference
+alcf-ai ls-endpoints
+alcf-ai ls-models tara  # replace tara with the cluster you want to inspect
 ```
 
-Use the discovered `id` values as the model names in your harness config — do not invent or copy stale IDs.
+Choose a current model ID and its serving cluster, then check its published capabilities against the harness requirements. The [CLI guide](https://docs.alcf.anl.gov/services/inference-endpoints/alcf-ai/#discovering-models-and-endpoints) also describes discovery and status commands.
 
-### 2. Generic curl smoke test (any harness)
+### 2. Chat Completions smoke test
+
+This example uses Tara's documented Chat Completions base URL. First select a model currently served by Tara that supports Chat Completions; change the base URL if using a different cluster or backend.
 
 ```bash
 TOKEN=$(alcf-tokens get-token inference)
-# Pick a base_url and model id from the discovery step above
 BASE=https://inference-api.alcf.anl.gov/resource_server/tara/api/v1
-MODEL=muse-spark-bf16  # replace with an id you actually saw in /models
+MODEL=muse-spark-bf16  # replace with a compatible ID from discovery
 
-curl -s "$BASE/chat/completions" \
+curl --fail-with-body -sS "$BASE/chat/completions" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d "{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello in one sentence.\"}]}" \
-  | python3 -m json.tool
+  -d "{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello in one sentence.\"}]}"
 ```
-A `401` here means your token is expired or missing; a `404` for `/models` or the model id means you used a stale path/id — re-discover.
+
+See the [API examples](https://docs.alcf.anl.gov/services/inference-endpoints/api/) for other protocols and clusters.
 
 ### 3. Harness-specific example: Hermes (illustrative — adapt to your harness)
 
-> For Hermes, inspect your config first (`hermes config get custom_providers` or `hermes config get providers`). Hermes honors `key_env` pointing to an env var on the legacy `custom_providers` list form. Example adapting the discovered values:
+> This illustrates a Hermes `custom_providers` configuration. Verify the syntax and supported authentication keys against your installed Hermes version and existing configuration before adapting it. Replace the base URL and model with values discovered for your chosen cluster.
 
 ```yaml
 # Example only — inspect your Hermes config and match its existing style
@@ -109,27 +82,27 @@ export ALCF_IS_KEY="$(alcf-tokens get-token inference)"
 hermes chat --model muse-spark-bf16 --provider custom:alcf-tara "Hello in one sentence."
 ```
 
-For another harness (e.g., OpenClaw), find its config file, note its URL/auth keys (check existing entries), and add the discovered `base_url` + model id + env-var reference in that harness's native format.
+For another harness, consult its configuration documentation and use its own provider format. For supported harnesses, the [agent guide](https://docs.alcf.anl.gov/services/inference-endpoints/agents/) also describes `alcf-ai agent run` and `alcf-ai agent configure`.
 
-### 4. Refreshing an expired token
+### 4. Refreshing a token in the environment
 
 ```bash
-alcf-tokens get-token inference --force  # or without --force; complete Globus flow if prompted
 export ALCF_IS_KEY="$(alcf-tokens get-token inference)"
-# Restart your harness process so it inherits the new env
-# (harness-specific: pkill -f hermes; hermes serve &  or  openclaw restart, etc.)
 ```
+
+The command refreshes an expired cached access token when possible. If it asks you to log in again, run `alcf-tokens login inference`, then repeat the export. An already-running process does not inherit a later export: restart only the intended harness process using its documented procedure, or use a supported token helper.
 
 ## Common Pitfalls
 
-- **Hard-coding a model table from docs.** Endpoints and model IDs rotate. If you get `model not found` or `404` for `/models`, re-run discovery — do not debug your harness config.
-- **`curl` succeeds but harness returns `401`.** Your harness process does not have the env var in its inherited environment. Confirm `echo ${#ALCF_IS_KEY}` is ~91 in the shell that launched the harness, then restart that harness process.
-- **Using `ALCF_API_KEY` instead of the env var your harness honors.** Check your harness's existing entries — for Hermes's legacy `custom_providers` it is `ALCF_IS_KEY`. Copying the wrong var name silently yields no auth.
-- **Pasting a static token into config.** Tokens expire (typically ~hours). Reference an env var or command, not a literal 91-char string.
-- **Mixing harness config formats.** Pasting a `custom_providers:` snippet into a harness that uses `providers:` (or `models:`) will be ignored. Inspect first.
+- **Wrong cluster, model, or protocol.** Re-run discovery and check the selected endpoint, model capabilities, and harness configuration. A 404 or model error can have more than one cause.
+- **`curl` succeeds but the harness returns `401`.** Check that the harness uses the intended endpoint and token source, and that any environment variable was exported before the process started. Validate the token without printing it; re-authenticate if necessary.
+- **Stale environment variable.** Refreshing the token cache does not update an existing environment variable or process. Re-export and restart the intended process, or use a supported token helper.
+- **Wrong configuration format.** Use the actual environment-variable name referenced by your provider configuration, and verify keys and API mode against your installed harness version.
 
 ## See Also
 
-- ALCF Inference Service gateway: `https://inference-api.alcf.anl.gov` (try `/models` on each base URL)
-- `alcf-tokens --help` (subcommands: `login`, `get-token`, `test-token`, `list-services`)
-- Your harness docs (e.g., `hermes config --help`, `openclaw --help`) to locate the correct config file and provider schema
+- [ALCF Inference Endpoints](https://docs.alcf.anl.gov/services/inference-endpoints/) — access, authentication, and clusters
+- [Agent configuration](https://docs.alcf.anl.gov/services/inference-endpoints/agents/) — supported agents and protocol requirements
+- [alcf-ai CLI and SDK](https://docs.alcf.anl.gov/services/inference-endpoints/alcf-ai/) — installation and discovery
+- [API examples](https://docs.alcf.anl.gov/services/inference-endpoints/api/) and [model capabilities](https://docs.alcf.anl.gov/services/inference-endpoints/models/) — request formats and model selection
+- Your harness documentation — provider schema and authentication options
