@@ -52,7 +52,7 @@ import sys
 
 EP_MAP = {
     "polaris": "9a947ba5-f537-4681-acf3-cc66485aadec",
-    "crux": "d01d0c83-e570-4977-9170-1b8f2316e7c6",
+    "crux": "fd8b54bb-9452-411d-8e3a-09408156a886",
 }
 
 from enum import Enum

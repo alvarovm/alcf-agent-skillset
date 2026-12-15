@@ -9,175 +9,163 @@ tags:
   - output
   - filesystem
 description: >
-  How to read job stdout/stderr through the ALCF IRI API after a job completes,
-  using the async filesystem head/view endpoints and task polling. Covers the
-  verified result nesting, the tail (501) workaround, and container-job
-  debugging. Load after submitting a job via IRI.
+  Use when reading or debugging job stdout and stderr through the ALCF IRI
+  filesystem API, including asynchronous tasks, partial reads, and tail.
 last_verified: "2026-07"
 ---
 
 ## Purpose
 
-Guide for reading job output (stdout/stderr) through the ALCF IRI API after a job
-completes. Covers where output lands, reading it via the async filesystem
-endpoints, parsing the result, and workarounds for unimplemented operations.
+Find and read PBS job output through the ALCF IRI filesystem API. For shared
+authentication, API versions, storage access, and resource discovery, load
+[IRI API fundamentals](../iri-api-fundamentals/SKILL.md).
 
-> **ALCF-direct API** (`https://api.alcf.anl.gov/api/v1`). Filesystem reads are
-> **asynchronous**: each call returns a task id you poll via `GET /task/{id}`.
-> See `api-fundamentals.md`. This is different from the AmSC (`amsc-client`)
-> `home.fs.view()` path.
+> **Verification:** v2 request shapes below come from the ALCF guide and have
+> not been live-tested as part of this update. Task ID, status, and content
+> shapes shown in the example were observed with v1; confirm them against the
+> v2 response before relying on them. A documented endpoint is not proof of
+> its current availability.
 
 ## Prerequisites
 
-- A valid IRI access token (see `api-fundamentals.md` — via `alcf-tokens login
-  iri` / `get_access_token("iri")`, or the `alcf_facility_api_globus_token.py`
-  helper)
-- A completed job submitted via IRI (see `job-submission.md`)
-- The **storage** resource UUID for the filesystem holding the output
-  (Home `6115bd2c-957a-4543-abff-5fae52992ff2`, Eagle `1c3ad9d4-2e91-42bc-becb-72b1fde1235c`)
+- An IRI token and filesystem access, as described in fundamentals.
+- The actual stdout and stderr paths for the job.
+- The matching **storage** resource UUID for each output path, discovered as
+  described in fundamentals. A compute UUID is not a filesystem UUID.
 
 ## Key Facts
 
-### Output file routing
+### Find the output
 
-Where stdout/stderr land depends on the `stdout_path` / `stderr_path` you gave
-at submit time (and the scheduler's naming). If you set them to a directory,
-PBS writes `<name>.o<jobid>` / `<name>.e<jobid>` style files there; if you set
-explicit file paths, output goes to those files. Record the exact paths you
-submitted with so you know what to read back.
+Submission's `stdout_path` and `stderr_path` specify output locations, but the
+exact filenames and directory-versus-file behavior depend on the scheduler
+and submission. Inspect job details and, if necessary, list the directory to
+find actual output paths. Do not assume a particular PBS filename without
+checking. For container or MPI failures, check stderr as well as stdout.
 
-### Read via a STORAGE resource, with the async task flow
+### Read output and poll a task
 
-Filesystem reads run against a **storage** resource (Home/Eagle), never a
-compute resource. Every read is a two-step async flow:
+For v2, `POST /api/v2/filesystem/head/{storage_id}` accepts JSON `path` and
+`lines`; `view` accepts `path`, byte `offset`, and byte `size`; `tail` accepts
+`path` and `lines`. These are asynchronous operations: poll the returned task
+with `GET /api/v2/task/{task_id}`. The guide limits each task's output to
+**9.5 Mb** (as written in the guide); confirm the units when sizing reads.
+Bound reads and request smaller chunks for large files.
 
-1. Call `GET /filesystem/head/{storage_id}` or `GET /filesystem/view/{storage_id}`
-   → returns a **task id**.
-2. Poll `GET /task/{task_id}` until `status` is `completed` (or `failed`/`error`),
-   then read the content.
+For v1, the guide shows `GET` with query parameters for these reads and
+`GET /api/v1/task/{task_id}` for polling. Do not use v1 methods with v2 URLs.
+The July 2026 v1 observations placed `head`/`view` text in
+`task["result"]["output"]["content"]`; the guide does not establish that v2
+uses the same response shape. A missing or unexpected shape is an error to
+investigate, not an empty output file.
 
-- **`head`** returns the first N **lines** (`lines` param);
-  content nests at `result.output.content` with `content_type: "lines"`.
-- **`view`** returns `size` **bytes** starting at `offset`;
-  content nests at `result.output.content` with `content_type: "bytes"`.
+### Reading the end of a file
 
-### Verified result nesting
+The guide documents v2 `tail`, but v1 `tail` returned HTTP 501 in July 2026.
+Check the target version's actual response; do not assume the historical v1
+result also applies to v2.
 
-For a completed `head`/`view` task, the text is at:
-
-```
-task["result"]["output"]["content"]
-```
-
-Guard defensively, since intermediate levels can be absent on error:
-
-```python
-def extract_content(task):
-    res = task.get("result") or {}
-    out = res.get("output")
-    if isinstance(out, dict):
-        return out.get("content", "")
-    # some ops return a bare string or list under result
-    return out if isinstance(out, str) else res.get("content", "")
-```
-
-### `tail` is 501 — slice a `view` instead
-
-`GET /filesystem/tail/{rid}` returns **501 Not Implemented**. To read the end of
-a file, `view` it (optionally with a large `offset`) and slice the content:
-`content[-3000:]`.
-
-### Container jobs: check stderr first
-
-For container / MPI jobs, **stderr** is usually more informative than stdout —
-it carries module loads, Apptainer startup messages, and error details. Read
-both, but look at stderr first when debugging.
+If `tail` is unavailable and the file's byte size is known independently,
+request a `view` range whose **offset plus size reaches the file's EOF**; for
+a last-byte window of width `N`, start at `max(0, file_size - N)`. A range
+starting at zero only reaches EOF for sufficiently small files. If the file
+size is unknown, `view` alone does not provide a reliable tail: obtain the
+size through a verified method or read successive ranges until EOF, observing
+task-size limits. Byte offsets can split a multibyte character, and the last
+N bytes are not necessarily the last N lines. If byte-range behavior or EOF
+cannot be established, use another authorized method to inspect the file.
 
 ## Examples
 
-### Read the first lines of a file (head)
+### Read first lines (v2, with explicit task errors)
+
+Replace the path and storage UUID. This example uses the **v1-observed** task
+response layout as a provisional assumption: if v2 differs, inspect its
+response and adapt the parser rather than treating missing data as empty.
 
 ```python
 import time
 import requests
-from alcf_facility_api_globus_token import get_access_token
+from alcf_tokens.auth import get_access_token
 
-BASE = "https://api.alcf.anl.gov/api/v1"
+BASE = "https://api.alcf.anl.gov/api/v2"
 HOME = "6115bd2c-957a-4543-abff-5fae52992ff2"
-headers = {"Authorization": f"Bearer {get_access_token()}"}
+headers = {"Authorization": f"Bearer {get_access_token('iri')}",
+           "User-Agent": "alcf-agent/1.0"}
+
 
 def poll(task_id, timeout=60):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        t = requests.get(f"{BASE}/task/{task_id}", headers=headers).json()
-        if t.get("status") in ("completed", "failed", "error"):
-            return t
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = requests.get(f"{BASE}/task/{task_id}", headers=headers, timeout=10)
+        response.raise_for_status()
+        task = response.json()
+        if not isinstance(task, dict):
+            raise ValueError(f"Unexpected task response: {task!r}")
+        status = task.get("status")
+        if status == "completed":
+            return task
+        if status in ("failed", "error"):
+            raise RuntimeError(f"Task {task_id} failed: {task!r}")
         time.sleep(1)
-    raise TimeoutError(task_id)
+    raise TimeoutError(f"Timed out waiting for task {task_id}")
+
 
 def extract_content(task):
-    res = task.get("result") or {}
-    out = res.get("output")
-    if isinstance(out, dict):
-        return out.get("content", "")
-    return out if isinstance(out, str) else res.get("content", "")
+    try:
+        content = task["result"]["output"]["content"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Unexpected task result shape: {task!r}") from exc
+    if not isinstance(content, str):
+        raise ValueError(f"Expected text content, got {type(content).__name__}")
+    return content
 
-# head: first 40 lines
-r = requests.get(f"{BASE}/filesystem/head/{HOME}",
-                 params={"path": "/home/<username>/logs/my_job.o12345", "lines": 40},
-                 headers=headers)
-r.raise_for_status()
-task = poll(r.json()["id"])
-print(extract_content(task))
+
+response = requests.post(
+    f"{BASE}/filesystem/head/{HOME}",
+    json={"path": "/home/<username>/logs/<output-file>", "lines": 40},
+    headers=headers, timeout=10,
+)
+response.raise_for_status()
+task_id = response.json()["id"]  # v1-observed task-handle shape; verify for v2.
+print(extract_content(poll(task_id)))
 ```
 
-### Read a byte range (view) and tail-by-slice
+A request can take up to its own timeout beyond the polling deadline. Task
+failures and HTTP errors should be reported to the user; a timeout is not
+proof that the task failed or was canceled. Do not print access tokens.
 
-```python
-# view: 4096 bytes from the start
-r = requests.get(f"{BASE}/filesystem/view/{HOME}",
-                 params={"path": "/home/<username>/logs/my_job.o12345",
-                         "size": 4096, "offset": 0},
-                 headers=headers)
-task = poll(r.json()["id"])
-content = extract_content(task)
+### Other reads
 
-# tail workaround: last 3000 chars
-print(content[-3000:])
-```
+Using the same `BASE`, `headers`, `poll`, and `extract_content` above, replace
+`head` and its JSON body with one of these v2 requests:
 
-### Read stdout and stderr for a completed job
+| Operation | JSON body |
+|---|---|
+| First 200 lines | `{"path": "<path>", "lines": 200}` to `filesystem/head` |
+| Last 200 lines | `{"path": "<path>", "lines": 200}` to `filesystem/tail`, if available |
+| Byte range | `{"path": "<path>", "offset": 0, "size": 4096}` to `filesystem/view` |
 
-```python
-def read_output(storage_id, stdout_path, stderr_path, lines=200):
-    out = {}
-    for label, path in (("stdout", stdout_path), ("stderr", stderr_path)):
-        try:
-            r = requests.get(f"{BASE}/filesystem/head/{storage_id}",
-                             params={"path": path, "lines": lines}, headers=headers)
-            r.raise_for_status()
-            out[label] = extract_content(poll(r.json()["id"]))
-        except Exception as e:
-            out[label] = f"<{type(e).__name__}: {e}>"
-    return out
-```
+Use the correct storage UUID for each path. The byte range shown begins at
+zero; it is **not** a tail of a file longer than 4096 bytes. Result shapes for
+other operations should also be checked before parsing.
 
 ## Common Pitfalls
 
-- **Skipping the async poll.** `head`/`view` return a task id; you must poll
-  `GET /task/{task_id}` for the content.
-- **Reading the wrong nesting.** Content is at `result.output.content`, not at
-  `result` directly. Use a defensive extractor.
-- **Using a compute resource UUID for a read.** Filesystem ops need a storage
-  UUID (Home/Eagle).
-- **Calling `tail`.** It returns 501 — `view` and slice instead.
-- **Reading immediately after job completion.** The filesystem may not have
-  flushed yet; if content looks empty/partial, retry after a short delay.
-- **Only checking stdout for container jobs.** stderr holds the module/Apptainer
-  detail — read it first when debugging.
+- **No output yet:** ensure the actual path is correct; output may be delayed
+  or incomplete shortly after job completion.
+- **HTTP 501:** the operation is unavailable on the target service/version;
+  use the conditional fallback above or another authorized method.
+- **Wrong content shape:** inspect the task and version rather than assuming a
+  missing result means an empty file.
+- **Failed or timed-out task:** report the error; don't silently turn it into
+  empty text. Check the task before retrying.
+- **Only checking stdout:** examine stderr too, especially for container or
+  MPI startup failures.
 
 ## See Also
 
-- `api-fundamentals.md` -- Auth, resource UUIDs, async task model, FS status table
-- `job-submission.md` -- Submitting and monitoring PBS jobs through the IRI API
-- ALCF IRI API docs: <https://docs.alcf.anl.gov/services/iri-api/>
+- [IRI API fundamentals](../iri-api-fundamentals/SKILL.md) — auth, versions,
+  storage resources, and general task behavior
+- [IRI job submission](../iri-job-submission/SKILL.md) — submit and monitor jobs
+- [ALCF IRI API guide](https://docs.alcf.anl.gov/services/iri-api/)

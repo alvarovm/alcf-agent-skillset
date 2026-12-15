@@ -10,223 +10,181 @@ tags:
   - pbs
   - compute
 description: >
-  How to submit, list, inspect, and cancel PBS jobs through the ALCF IRI API
-  (api.alcf.anl.gov) using a Globus Bearer token. Covers the JSON job body
-  schema, the resources/attributes fields, and job monitoring. Load when
-  submitting jobs via IRI.
+  Use when submitting, listing, inspecting, or canceling PBS jobs through the
+  ALCF IRI API, including job resources, attributes, and status filters.
 last_verified: "2026-07"
 ---
 
 ## Purpose
 
-Guide for submitting and monitoring PBS jobs through the ALCF IRI API. Covers the
-job request schema, listing/inspecting/cancelling jobs, and monitoring patterns.
+Submit and monitor PBS jobs through the ALCF-direct IRI REST API. For
+credentials, API versions, and resource discovery, first load
+[IRI API fundamentals](../iri-api-fundamentals/SKILL.md); for stdout and
+stderr, use [IRI output retrieval](../iri-output-retrieval/SKILL.md).
 
-> **ALCF-direct API** (`https://api.alcf.anl.gov/api/v1`). Job submission is a
-> plain JSON `POST` — there is **no GraphQL layer and no base64 workaround**.
-> This is different from the AmSC (`amsc-client`) path; see `api-fundamentals.md`.
-
-> **Verification note:** the request/response shapes below are taken from the
-> ALCF IRI documentation (<https://docs.alcf.anl.gov/services/iri-api/>) and the
-> live OpenAPI spec (<https://api.alcf.anl.gov/openapi.json>). The job *submit*,
-> *cancel*, and *update* flows in this skill are **doc/spec-derived and have not
-> been live-tested**; read-only status/list flows have. Treat submit/cancel as
-> authoritative-per-docs but confirm against a real job before depending on exit
-> semantics.
+> **Verification:** v2 examples follow the ALCF guide and have not been
+> live-tested as part of this update. Previous read-only status/list flows
+> were tested on v1; submit, cancel, and update flows were doc/spec-derived,
+> not live-tested. Do not retry an uncertain submission blindly: check job
+> status first to avoid duplicate jobs.
 
 ## Prerequisites
 
-- A valid IRI access token (see `api-fundamentals.md` — via `alcf-tokens login
-  iri` / `get_access_token("iri")`, or the `alcf_facility_api_globus_token.py`
-  helper)
-- An ALCF allocation with a valid project account
-- The target compute resource UUID (e.g. Polaris `55c1c993-1124-47f9-b823-514ba3849a9a`)
+- An IRI token obtained with `alcf-tokens` (see fundamentals).
+- An active project allocation and appropriate queue on the target system.
+- The target **compute** resource UUID, resolved through resource discovery.
 
 ## Key Facts
 
-### Endpoints
+The guide lists **Aurora, Polaris, and Crux** as supported compute resources.
+Its primary examples use v2; for these compute operations, the guide says v1
+uses the same paths and methods after substituting `/api/v1` for `/api/v2`.
+Requests use a Bearer token and JSON where a body is supplied.
 
-| Action | Method & Path |
-|--------|---------------|
-| Submit a job | `POST /api/v1/compute/job/{resource_id}` |
-| Update a job | `PUT /api/v1/compute/job/{resource_id}/{job_id}` |
-| List jobs | `POST /api/v1/compute/status/{resource_id}` |
-| Get one job | `GET /api/v1/compute/status/{resource_id}/{job_id}` |
-| Cancel a job | `DELETE /api/v1/compute/cancel/{resource_id}/{job_id}` |
+| Action | v2 method and path |
+|---|---|
+| Submit | `POST /api/v2/compute/job/{resource_id}` |
+| List/filter | `POST /api/v2/compute/status/{resource_id}` |
+| Inspect | `GET /api/v2/compute/status/{resource_id}/{job_id}` |
+| Cancel | `DELETE /api/v2/compute/cancel/{resource_id}/{job_id}` |
 
-Currently supported compute resources for job submission: **Polaris** and
-**Crux** (per the ALCF docs). Send `Authorization: Bearer <token>` and, for POST
-bodies, `Content-Type: application/json`.
+Submission is a JSON request, not the separate AmSC/GraphQL workflow. The
+following fields appear in the guide's job example:
 
-### Job request body schema
+| Field | Purpose |
+|---|---|
+| `executable`, `arguments` | Program and argument list |
+| `name` | Job name |
+| `stdout_path`, `stderr_path` | Output locations; confirm actual resulting paths |
+| `environment` | Environment variables |
+| `resources.node_count` | Requested node count |
+| `resources.cpu_cores_per_process` | CPU cores requested per node (PBS `ncpus`); if omitted, the guide says each node gets all its CPU cores |
+| `attributes.duration` | Wall time in seconds |
+| `attributes.queue_name`, `attributes.account` | PBS queue and project allocation |
+| `attributes.custom_attributes` | Scheduler-specific attributes, including filesystems |
 
-`POST /compute/job/{resource_id}` takes a JSON body. Key fields (from the
-OpenAPI `Job` schema):
+For Aurora, the guide specifies `{"filesystems": "flare"}` as
+`custom_attributes`; its Polaris example uses `{"filesystems": "home:eagle"}`.
+Choose paths, queue, and resource settings appropriate to the target system.
+For system queue limits, consult the current system guide rather than relying
+on a hard-coded table.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `executable` | str | Path to executable, e.g. `/bin/bash` |
-| `arguments` | list[str] | Arguments to the executable |
-| `directory` | str | Working directory on the compute node |
-| `name` | str | Job name |
-| `stdout_path` | str | Directory (or file) for stdout |
-| `stderr_path` | str | Directory (or file) for stderr |
-| `environment` | dict | Environment variables |
-| `resources` | object | `ResourceSpec` (see below) |
-| `attributes` | object | `JobAttributes` (see below) |
-| `pre_launch` / `post_launch` | str | Commands run before/after the executable (exist in the ALCF schema; verify before relying on them) |
-
-**`resources` (ResourceSpec):** `node_count`, `process_count`,
-`processes_per_node`, `cpu_cores_per_process`, `gpu_cores_per_process`,
-`exclusive_node_use` (default `true`), `memory`.
-
-**`attributes` (JobAttributes):**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `duration` | int | Wall time in **SECONDS** |
-| `queue_name` | str | PBS queue name |
-| `account` | str | Project allocation to charge |
-| `reservation_id` | str | Optional reservation |
-| `custom_attributes` | dict | Passthrough PBS attributes, e.g. `{"filesystems": "home:eagle"}` |
-
-`duration`, `queue_name`, and `account` are effectively required for a real job.
-
-### Embedding module loads
-
-There is no separate "module setup" step to worry about at the API layer — put
-`module load ...` and environment setup directly in your command. When running a
-script that needs the module system, invoke bash as a **login shell** (`-l`) so
-`module` is initialized:
-
-```json
-{"executable": "/bin/bash", "arguments": ["-lc", "module load conda; conda activate base; python train.py"]}
-```
-
-### Queue limits (Polaris, reference)
-
-| Queue | Nodes | Max wall time | Notes |
-|-------|-------|---------------|-------|
-| debug | 1–2 | 1 h (3600 s) | Typically 1 running job per user |
-| debug-scaling | 1–10 | 1 h (3600 s) | |
-| prod | 10–496 | 24 h (86400 s) | Routing queue |
-
-Always confirm current limits in the ALCF Polaris docs; queue policy changes.
+The earlier v1 spec also listed `directory`, `pre_launch`, `post_launch`,
+`process_count`, `processes_per_node`, `gpu_cores_per_process`,
+`exclusive_node_use`, `memory`, and `reservation_id`. Check the target
+version's OpenAPI schema and system behavior before relying on these fields or
+defaults. The same applies to the previously listed v1 job-update endpoint,
+which is not covered by the current guide.
 
 ## Examples
 
-### Submit a job
+### Submit a Polaris job (v2)
 
-=== "cURL"
-
-    ```bash
-    access_token=$(python alcf_facility_api_globus_token.py get_access_token)
-    resource_id="55c1c993-1124-47f9-b823-514ba3849a9a"   # Polaris
-
-    curl -X POST "https://api.alcf.anl.gov/api/v1/compute/job/${resource_id}" \
-         -H "Authorization: Bearer ${access_token}" \
-         -H "Content-Type: application/json" \
-         -d '{
-               "executable": "/bin/bash",
-               "arguments": ["-lc", "echo Start; sleep 10; echo End"],
-               "name": "my_job",
-               "stdout_path": "/home/<username>/logs",
-               "stderr_path": "/home/<username>/logs",
-               "resources": {"node_count": 1},
-               "attributes": {
-                   "duration": 300,
-                   "queue_name": "debug",
-                   "account": "<your-project>",
-                   "custom_attributes": {"filesystems": "home:eagle"}
-               }
-             }'
-    ```
-
-=== "Python"
-
-    ```python
-    import requests
-    from alcf_facility_api_globus_token import get_access_token
-
-    BASE = "https://api.alcf.anl.gov/api/v1"
-    POLARIS = "55c1c993-1124-47f9-b823-514ba3849a9a"
-    headers = {"Authorization": f"Bearer {get_access_token()}",
-               "Content-Type": "application/json"}
-
-    body = {
-        "executable": "/bin/bash",
-        "arguments": ["-lc", "echo Start; sleep 10; echo End"],
-        "name": "my_job",
-        "stdout_path": "/home/<username>/logs",
-        "stderr_path": "/home/<username>/logs",
-        "resources": {"node_count": 1},
-        "attributes": {
-            "duration": 300,
-            "queue_name": "debug",
-            "account": "<your-project>",
-            "custom_attributes": {"filesystems": "home:eagle"},
-        },
-    }
-    r = requests.post(f"{BASE}/compute/job/{POLARIS}", json=body, headers=headers)
-    print(r.status_code, r.json())
-    ```
-
-### List jobs
-
-`POST /compute/status/{resource_id}` with query params `historical`, `limit`,
-`offset`, `include_spec`. Returns a **list** of job objects; each has an `id`
-(the PBS id, e.g. `3095452.polaris-pbs-01...`) and a nested
-`status: {state, exit_code}`.
+Replace the placeholders with authorized values. Ensure the output directory
+exists and use the queue and filesystem settings appropriate for your system.
+This request submits a real job when run.
 
 ```python
-r = requests.post(
+import requests
+from alcf_tokens.auth import get_access_token
+
+BASE = "https://api.alcf.anl.gov/api/v2"
+POLARIS = "55c1c993-1124-47f9-b823-514ba3849a9a"
+headers = {"Authorization": f"Bearer {get_access_token('iri')}",
+           "User-Agent": "alcf-agent/1.0"}
+body = {
+    "executable": "/bin/bash",
+    "arguments": ["-lc", "echo Start; sleep 10; echo End"],
+    "name": "my_job",
+    "stdout_path": "/home/<username>/logs",
+    "stderr_path": "/home/<username>/logs",
+    "resources": {"node_count": 1},
+    "attributes": {
+        "duration": 300,
+        "queue_name": "<queue>",
+        "account": "<project>",
+        "custom_attributes": {"filesystems": "home:eagle"},
+    },
+}
+response = requests.post(f"{BASE}/compute/job/{POLARIS}",
+                         json=body, headers=headers, timeout=30)
+response.raise_for_status()
+print(response.json())  # Save the returned job ID and output locations.
+```
+
+A login shell (`-lc`) can be useful when the workload needs the site's module
+initialization; test its environment on the target system.
+
+### List and filter jobs
+
+This example reuses `BASE`, `POLARIS`, and `headers` above. The guide supports
+`historical`, `limit`, and `offset` query parameters and optional JSON filters:
+`states`, `owner`, `jobIds`, `queue`, and `accountingId`. Filters can be
+combined. Use `historical=true` to include completed jobs.
+
+```python
+response = requests.post(
     f"{BASE}/compute/status/{POLARIS}",
-    params={"historical": "false", "limit": 10, "offset": 0},
-    headers=headers,
+    params={"historical": "true", "limit": 10, "offset": 0},
+    json={"states": ["active"], "queue": "<queue>"},
+    headers=headers, timeout=30,
 )
-for job in r.json():
-    st = job.get("status") or {}
-    print(job["id"], st.get("state"), st.get("exit_code"))
+response.raise_for_status()
+print(response.json())
 ```
 
-### Get one job
+The earlier v1 status observations returned a list with job IDs and nested
+`status.state` / `status.exit_code`. Confirm the response shape for the
+chosen API version before parsing it.
+
+### Inspect one job
+
+Use the job ID returned by submission or listing, and reuse the variables
+above.
 
 ```python
-r = requests.get(
-    f"{BASE}/compute/status/{POLARIS}/{job_id}",
-    params={"historical": "true"},
-    headers=headers,
-)
-job = r.json()
-print(job["id"], (job.get("status") or {}).get("state"))
+job_id = "<jobid>"
+response = requests.get(f"{BASE}/compute/status/{POLARIS}/{job_id}",
+                        params={"historical": "true"}, headers=headers, timeout=30)
+response.raise_for_status()
+print(response.json())
 ```
 
-### Cancel a job
+### Cancel one job
 
-Returns HTTP `204 No Content` on success.
+This changes remote state; run it only for a job the user has asked to cancel.
+Reuse `job_id`, `BASE`, `POLARIS`, and `headers` above.
 
 ```python
-r = requests.delete(f"{BASE}/compute/cancel/{POLARIS}/{job_id}", headers=headers)
-print("Canceled" if r.status_code == 204 else r.json())
+response = requests.delete(f"{BASE}/compute/cancel/{POLARIS}/{job_id}",
+                           headers=headers, timeout=30)
+response.raise_for_status()
+if response.status_code == 204:
+    print("Job canceled")
+else:
+    print(response.text)
 ```
+
+The guide documents HTTP `204 No Content` on successful cancellation. Do not
+call `.json()` on that empty response.
 
 ## Common Pitfalls
 
-- **`duration` is in SECONDS.** `attributes.duration = 60` is one minute; use
-  `3600` for one hour.
-- **Job state is nested.** Read `job["status"]["state"]` /
-  `["exit_code"]`, not a top-level `state` field.
-- **Forgetting the `-l` login shell** when a command needs `module`. Without it:
-  `module: command not found`.
-- **Wrong resource UUID.** Job ops need a *compute* resource UUID; filesystem
-  ops need a *storage* one.
-- **Cancel returns 204 with no body.** Don't call `.json()` on a successful
-  cancel.
-- **Do not use base64/GraphQL workarounds.** Those apply to the AmSC client, not
-  the ALCF-direct REST API. Complex commands go straight into `arguments`.
+- **Wrong wall-time unit:** `attributes.duration` is seconds, not minutes.
+- **Wrong resource:** submit with a compute UUID, not a storage UUID.
+- **Wrong filesystems or queue:** use values for the target system and project;
+  Aurora's guide example uses `flare`, not the Polaris `home:eagle` example.
+- **Ambiguous submit timeout:** the job might have been accepted; inspect jobs
+  before attempting another submission.
+- **Assumed output filename or response shape:** inspect the returned job
+  details and the actual output location; v1 observations do not establish
+  every v2 response shape.
 
 ## See Also
 
-- `api-fundamentals.md` -- Auth, base URL, resource UUIDs, Cloudflare UA pitfall
-- `output-retrieval.md` -- Reading job stdout/stderr after completion
-- ALCF IRI API docs: <https://docs.alcf.anl.gov/services/iri-api/>
+- [IRI API fundamentals](../iri-api-fundamentals/SKILL.md) — authentication,
+  versions, resources, and tasks
+- [IRI output retrieval](../iri-output-retrieval/SKILL.md) — stdout and stderr
+- [ALCF IRI API guide](https://docs.alcf.anl.gov/services/iri-api/)
+- [Globus Compute multiuser endpoints](../jobs-globus-compute-multiuser-endpoints/SKILL.md)
+  — a separate function-execution service

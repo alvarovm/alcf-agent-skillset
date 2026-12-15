@@ -14,7 +14,7 @@ description: >
   Covers Crux node architecture (256 nodes, 2x AMD EPYC Rome 64-core CPUs,
   CPU-only), Slingshot interconnect, storage mounts, login nodes, and queue
   definitions. Load before any Crux-specific task.
-last_verified: "2026-06"
+last_verified: "2026-12"
 alcf_docs_url: "https://docs.alcf.anl.gov/crux/queueing-and-running-jobs/running-jobs/"
 ---
 
@@ -33,7 +33,7 @@ System overview for agents planning work on Crux. Provides hardware specs, queue
 - 256 compute nodes total (64 compute blades × 4 nodes/blade).
 - Per compute node: 2x AMD EPYC 7742 (Rome) 64-core CPUs = 128 physical cores, 256 hyperthreads. 256 GB DDR4 (128 GB per CPU).
 - Each CPU has 4 NUMA domains × 16 cores. For NUMA-aware binding, see node architecture in the Crux machine-overview docs.
-- User Access Nodes (UANs / login nodes): `crux-login-01`, `crux-login-02` — dual-socket AMD EPYC 7543 (Milan) 32-core.
+- User Access Nodes (UANs / login nodes): `crux-uan-0001`, `crux-uan-0002` — dual-socket AMD EPYC 7543 (Milan) 32-core processors.
 - Interconnect: HPE Slingshot.
 - Storage mounts:
   - `/home` — small home directory with quota; backed up.
@@ -41,18 +41,21 @@ System overview for agents planning work on Crux. Provides hardware specs, queue
   - `/lus/grand/projects` — Grand project storage, also available depending on allocation.
   - Lustre file striping applies — see ALCF training material for tuning large I/O.
 - Module system: `module use /soft/modulefiles` for additional software (e.g. `module load spack-pe-base; module load cmake`).
+- Default programming environments: `PrgEnv-cray` is the default; `PrgEnv-gnu` is also available. Use the Cray compiler wrappers `cc`, `CC`, and `ftn`, or switch to `PrgEnv-gnu` when the GNU toolchain is required.
+- Building: use UAN/login nodes for small builds, and an interactive compute-node job for larger parallel builds; for example, `qsub -I -q workq -A <project> -l select=1:system=crux -l walltime=<time> -l filesystems=home:eagle`.
+- Containers: Apptainer support is not yet available on Crux; do not assume a Polaris container workflow works here.
 - Proxy (required on compute nodes for outbound HTTP): `http://proxy.alcf.anl.gov:3128` — set `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`/`ftp_proxy`.
 - Default `OMP_NUM_THREADS` on a compute node is 256 (all hyperthreads). **Set it explicitly** for OpenMP codes or risk severe oversubscription.
 - Queue definitions:
 
 | Queue | Nodes | Walltime | Notes |
 |-------|-------|----------|-------|
-| debug | 1-8 | 5min-2hr | 8-node jobs are exclusive |
-| workq-route → workq | 1-184 | 5min-24hr | Routing queue. workq: 20 jobs queued/running per project, 10 running |
+| debug | 1-4 | 5min-2hr | Max 1 job running and 1 job queued per user; at most 8 nodes in use across all debug jobs |
+| workq-route → workq | 1-176 | 5min-24hr | Routing queue. workq: 20 jobs queued/running per project, 10 running |
 | preemptable | 1-10 | 5min-72hr | Killable without warning when demand jobs arrive. Max 20 jobs running/accruing/queued per project. Use `#PBS -r y` to make jobs rerunnable |
 | demand | 1-64 | 5min-1hr | By request only — email support@alcf.anl.gov |
 
-- `workq-route` is the routing queue that lands jobs in the `workq` execution queue (cap: 184 nodes, 24 hr).
+- `workq-route` is the routing queue that lands jobs in the `workq` execution queue (cap: 176 nodes, 24 hr).
 - Per-project limit on `workq-route`: 100 jobs max.
 - Job submission requires the `select=N:system=crux` resource string and a `filesystems` flag (e.g. `-l filesystems=home:eagle`).
 - `place=scatter` distributes ranks across nodes; common for MPI jobs.
@@ -67,7 +70,7 @@ ssh username@crux.alcf.anl.gov
 qsub -I -A myproject -q debug -l select=1:system=crux \
   -l walltime=00:30:00 -l filesystems=home:eagle
 
-# Submit an MPI+OpenMP batch job (4 nodes, 8 ranks/node, 8 OMP threads/rank)
+# Submit an MPI+OpenMP batch job (4 nodes, 64 ranks/node, 2 OMP threads/rank)
 qsub job.sh
 
 # Inspect queue
@@ -107,6 +110,8 @@ OMP_ARGS="--env OMP_NUM_THREADS=${NTHREADS} --env OMP_PROC_BIND=true --env OMP_P
 mpiexec ${MPI_ARGS} ${OMP_ARGS} ./hello_affinity
 ```
 
+Each CPU has 64 physical cores and exposes 128 hardware threads with SMT. The sample below uses 64 physical-core targets per node with two OpenMP threads per rank; it does not use all 256 hardware threads.
+
 Useful `mpiexec` flags on Crux:
 - `-n <N>` total MPI ranks; `-ppn <N>` ranks per node.
 - `--cpu-bind <type>` (`depth`, `list:0:1:...`, etc.) for explicit core pinning.
@@ -117,12 +122,14 @@ Useful `mpiexec` flags on Crux:
 ## Common Pitfalls
 
 - **No GPUs on Crux** — if a workload requires accelerators, target Polaris or Aurora instead.
+- **Build on the appropriate node** — do not run large parallel builds on UAN/login nodes. Request a compute node interactively or submit a batch build.
 - `select=N` alone is insufficient — include `system=crux` (`-l select=N:system=crux`) and a `filesystems` flag, otherwise jobs may be rejected or queue against the wrong resources.
 - Default `OMP_NUM_THREADS=256` on compute nodes — always set it explicitly for OpenMP codes, otherwise threads will heavily oversubscribe the 128 physical cores.
 - `preemptable` queue jobs can be killed at any moment when the `demand` queue is in use — add `#PBS -r y` if the job is rerunnable.
 - The `demand` queue is by-request-only — do not target it without prior approval from support@alcf.anl.gov.
 - Compute nodes have no direct internet — export the `proxy.alcf.anl.gov:3128` proxy variables before any outbound HTTP/HTTPS/FTP.
 - `/eagle` is NOT backed up — archive critical data yourself.
+- Apptainer is not yet supported on Crux — do not add an Apptainer/Polaris container step until the Crux docs change.
 - When launching multiple `mpiexec` instances on different node subsets, you must split `$PBS_NODEFILE` and pass `--hostfile` explicitly — without it, every invocation defaults to the full node list.
 
 ## See Also
@@ -131,5 +138,8 @@ Useful `mpiexec` flags on Crux:
 - `../systems-aurora-overview/SKILL.md` — Aurora (Intel GPU system)
 - `../iri-job-submission/SKILL.md` — submitting Crux jobs via the IRI API
 - https://docs.alcf.anl.gov/crux/getting-started/ — Crux getting started
+- https://docs.alcf.anl.gov/crux/compiling-and-linking/compiling-and-linking-overview/ — Cray/GNU compilers and compute-node builds
+- https://docs.alcf.anl.gov/crux/data-science/python/ — Python virtual environments and `mpi4py`
+- https://docs.alcf.anl.gov/crux/containers/containers/ — current Crux container support status
 - https://docs.alcf.anl.gov/crux/queueing-and-running-jobs/running-jobs/ — Crux queues and job submission
 - https://github.com/argonne-lcf/GettingStarted/tree/master/Examples/Crux — Crux example jobs (affinity, ensembles)

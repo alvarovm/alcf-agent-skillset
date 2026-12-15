@@ -9,291 +9,198 @@ tags:
   - globus
   - authentication
 description: >
-  How to authenticate to the ALCF IRI API (ALCF Facility API) with a Globus
-  token, call its REST endpoints at api.alcf.anl.gov/api/v1, and navigate its
-  resources (compute, storage) by UUID. Includes the filesystem API status
-  table (implemented vs 501) and the Cloudflare User-Agent pitfall. Load
-  before any IRI API interaction.
+  Use when authenticating to the ALCF IRI API, selecting API v2 or v1,
+  discovering compute and storage resources, or interpreting asynchronous
+  filesystem tasks and version-specific limitations.
 last_verified: "2026-07"
 ---
 
 ## Purpose
 
-Foundation for all IRI (Integrated Research Infrastructure) API interactions at
-ALCF. Covers authentication, the REST endpoint surface, resource UUIDs, the
-asynchronous task model, and filesystem API limitations. Load this skill before
-any IRI API interaction.
+Foundation for ALCF IRI API interactions: authentication, API versions,
+resource discovery, filesystem access, and asynchronous tasks. For PBS jobs
+or reading job output, load the corresponding skill linked below.
 
-> **This skill targets the ALCF-direct API** (`https://api.alcf.anl.gov/api/v1`),
-> as documented at <https://docs.alcf.anl.gov/services/iri-api/>. It does **not**
-> use the AmSC (`amsc-client` / `api.american-science-cloud.org`) path. The two
-> are different APIs with different auth, endpoints, and request shapes; do not
-> mix them.
+This is the ALCF-direct REST API, not the AmSC (`amsc-client`) API. Their
+endpoints, authentication, and request shapes are not interchangeable.
+
+> **Verification:** v2 information below follows the ALCF guide; the v1
+> observations are from July 2026. Neither is a claim that every endpoint has
+> been live-tested recently. Keep the existing `last_verified` date until the
+> complete skill has been checked on a system.
 
 ## Prerequisites
 
-- Python 3.8+
-- `pip install globus-sdk`
-- An ALCF account (the API authenticates with your ALCF credentials via Globus)
+- An ALCF account authenticated through Globus.
+- Python 3.10+ and `alcf-tokens` for the preferred authentication method;
+  Python examples using `requests` also require that package in the chosen
+  environment. Use an existing suitable environment; obtain approval before
+  creating a new one.
+- Filesystem access additionally requires an allocation on at least one of
+  Polaris, Sophia, or Crux, according to the guide.
 
 ## Key Facts
 
-### Base URL
+### API versions
 
-All endpoints are rooted at:
+The guide's primary examples use `https://api.alcf.anl.gov/api/v2`; v1 remains
+available at `https://api.alcf.anl.gov/api/v1`. For status, compute, task, and
+account examples the guide says to substitute the version in the URL. For
+filesystem operations this substitution alone is **not** enough:
 
-```
-https://api.alcf.anl.gov/api/v1
-```
+| Version | Filesystem requests | Task lookup |
+|---|---|---|
+| v2 | `POST` with a JSON body for all filesystem operations | `GET /api/v2/task/{task_id}` |
+| v1 | Operation-specific methods and inputs; e.g. `head` and `view` use `GET` with query parameters | `GET /api/v1/task/{task_id}` |
 
-The full OpenAPI specification is at
-<https://api.alcf.anl.gov/openapi.json>, and interactive Swagger docs are at
-<https://api.alcf.anl.gov/>.
-
-### CRITICAL: Set a non-default User-Agent
-
-`api.alcf.anl.gov` sits behind Cloudflare, which returns **HTTP 403
-`{"error":"error code: 1010"}`** when the request `User-Agent` is a default
-library string such as `Python-urllib/3.x`. This is a bot-block, *not* an auth
-or scope problem — the same valid token succeeds via `curl` and fails via a
-default `urllib` UA.
-
-Always send a normal User-Agent header (e.g. `curl/8.x`, `python-requests/2.x`,
-or an app-specific string like `alcf-agent/1.0`). The `requests` library sets a
-non-default UA by default, so plain `requests` calls work; raw `urllib` needs an
-explicit header.
+Use the same version for an operation and its task lookup. See the [v1
+OpenAPI spec](https://api.alcf.anl.gov/api/v1/openapi.json), [v2 OpenAPI
+spec](https://api.alcf.anl.gov/api/v2/openapi.json), and [Swagger
+UI](https://api.alcf.anl.gov/). Verify the relevant schema when using fields
+not shown in the guide.
 
 ### Authentication
 
-Auth uses a Globus OAuth token. There is a single token for the entire IRI
-API — the same token is used for `/compute/*`, `/filesystem/*`, and
-`/account/*` (despite the underlying scope being named `filesystem`). You can
-obtain it two ways:
-
-- **Option A — `alcf-tokens` (recommended):** the centralized ALCF token CLI.
-- **Option B — the `alcf_facility_api_globus_token.py` helper script.**
-
-Both mint the same IRI scope
-(`https://auth.globus.org/scopes/6be511f6-a071-471f-9bc0-02a0d0836723/filesystem`);
-use whichever is already set up. Send the result as `Authorization: Bearer
-<access_token>` on every authenticated request either way.
-
-#### Option A — alcf-tokens (recommended)
-
-`alcf-tokens` is the centralized ALCF token CLI. Load the **`alcf-tokens`**
-skill for the full reference; for IRI you only need:
+Use `alcf-tokens` in a suitable existing environment; see the
+[alcf-tokens skill](../software-alcf-tokens/SKILL.md) for installation,
+authentication, refresh, and troubleshooting. For IRI:
 
 ```bash
-pip install alcf-tokens
-alcf-tokens login iri            # one-time browser login (or: alcf-tokens login, all services)
-alcf-tokens test-token iri       # -> {"ready": true, "error": null}
+alcf-tokens login iri
+alcf-tokens test-token iri
+access_token=$(alcf-tokens get-token iri)
 ```
 
 ```python
-from alcf_tokens.auth import get_access_token   # refreshes as needed
-access_token = get_access_token("iri")
-headers = {"Authorization": f"Bearer {access_token}",
-           "User-Agent": "alcf-agent/1.0"}       # UA still required (see above)
+from alcf_tokens.auth import get_access_token
+
+headers = {"Authorization": f"Bearer {get_access_token('iri')}",
+           "User-Agent": "alcf-agent/1.0"}
 ```
 
-Or from the shell: `access_token=$(alcf-tokens get-token iri)`.
+The guide says access tokens last 48 hours and retrieval refreshes expired
+tokens; refreshed tokens are authorized for up to seven days before manual
+re-authentication is required. Initial login needs interactive authentication.
+Protect token caches and do not expose tokens in logs or source files.
 
-The examples below use the Option B `get_access_token()` import; to use
-alcf-tokens instead, swap it for
-`from alcf_tokens.auth import get_access_token` and call `get_access_token("iri")`.
+The `alcf_facility_api_globus_token.py` helper is **deprecated** in the guide.
+Existing users may still use its `authenticate` and `get_access_token`
+commands; prefer `alcf-tokens` for new examples. The previous v1 observation
+was that both methods used the same IRI scope for compute, filesystem, and
+account operations. Status endpoints (`/status/*` and `/facility`) were
+observed to be public.
 
-#### Option B — alcf_facility_api_globus_token.py
+### Resource discovery and paths
 
-**1. Install the Globus SDK and download the auth script:**
+Compute operations use a **compute resource UUID**; filesystem operations use
+a **storage resource UUID**. Query `GET /api/v2/status/resources` to discover
+current resource IDs and availability. IDs below are previous v1 observations,
+not a guarantee of current support:
 
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install globus-sdk
+| Resource | Type | UUID |
+|---|---|---|
+| Polaris | compute | `55c1c993-1124-47f9-b823-514ba3849a9a` |
+| Crux | compute | `8b9b42f7-572a-4909-8472-a0453436304c` |
+| Aurora | compute | `0325fc07-6fb7-4453-b772-3d5030b2df72` |
+| Sophia | compute | `9674c7e1-aecc-4dbb-bf01-c9197e027cd6` |
+| Home | storage | `6115bd2c-957a-4543-abff-5fae52992ff2` |
+| Eagle | storage | `1c3ad9d4-2e91-42bc-becb-72b1fde1235c` |
 
-wget https://raw.githubusercontent.com/argonne-lcf/alcf-facility-api-token/refs/heads/main/alcf_facility_api_globus_token.py
-# (or: curl -O <same URL>)
-```
+The existence of a compute resource in discovery does not imply job submission
+is supported on it. Resolve the appropriate storage ID for the requested path:
 
-**2. Authenticate (one-time, interactive browser step):**
+| Filesystem | Documented paths |
+|---|---|
+| Home | `/home` |
+| Eagle | `/eagle`, `/lus/eagle` |
+| Flare | `/flare`, `/lus/flare/projects` |
+| Grand | Target Eagle with `/lus/eagle/clone/g2/projects/` |
 
-```bash
-python alcf_facility_api_globus_token.py authenticate
-```
+Actual access is subject to the identity's authorization and the filesystem's
+path restrictions. The July 2026 v1 observations also reported a per-identity
+allowlist; confirm current restrictions if a path is rejected.
 
-Copy the printed URL into a browser, authenticate with your ALCF credentials
-(select "Argonne LCF" and enter your MobilePass+ code), and paste the resulting
-authorization code back into the terminal.
+### Asynchronous filesystem tasks
 
-**3. Retrieve an access token:**
+Filesystem operations return a task ID, not file contents. Poll the matching
+version's `GET /task/{task_id}` until completion and inspect its result. Bound
+the wait, check both HTTP and task failures, and handle unexpected response
+shapes. The guide states a **9.5 Mb output limit per task**; confirm the intended
+units with the service when sizing reads. See the
+[output-retrieval skill](../iri-output-retrieval/SKILL.md) for a polling and
+content example.
 
-=== "Bash"
+### Historical v1 filesystem observations (July 2026)
 
-    ```bash
-    access_token=$(python alcf_facility_api_globus_token.py get_access_token)
-    ```
+These are observations for v1 at that time, **not v2 implementation
+claims**. An endpoint in the guide or OpenAPI spec is not proof of current
+live availability. The guide now documents v2 `tail` and `checksum`; check the
+service before relying on them.
 
-=== "Python"
-
-    ```python
-    from alcf_facility_api_globus_token import get_access_token
-    access_token = get_access_token()
-    ```
-
-- Access tokens are valid for **48 hours**. `get_access_token` auto-refreshes an
-  expired token.
-- Refreshed tokens are authorized for up to **7 days**, after which you must
-  re-run `authenticate`.
-- The token cache lives at
-  `~/.globus/app/8b84fc2d-49e9-49ea-b54d-b3a29a70cf31/alcf_facility_api_app/tokens.json`.
-
-Send the token as a Bearer header on every authenticated request:
-
-```
-Authorization: Bearer <access_token>
-```
-
-Status endpoints (`/status/*`, `/facility`) are **public** and require no token.
-
-### Resource IDs (UUIDs, not names)
-
-The ALCF-direct API addresses resources by **UUID**, not by string name. Fetch
-the live map any time from the public endpoint
-`GET /api/v1/status/resources`. Current values (verified 2026-07):
-
-| Resource | Type    | UUID                                   | Filesystem paths |
-|----------|---------|----------------------------------------|------------------|
-| Polaris  | compute | `55c1c993-1124-47f9-b823-514ba3849a9a` | N/A (jobs only)  |
-| Crux     | compute | `8b9b42f7-572a-4909-8472-a0453436304c` | N/A (jobs only)  |
-| Aurora   | compute | `0325fc07-6fb7-4453-b772-3d5030b2df72` | N/A (jobs only)  |
-| Sophia   | compute | `9674c7e1-aecc-4dbb-bf01-c9197e027cd6` | N/A (jobs only)  |
-| Home     | storage | `6115bd2c-957a-4543-abff-5fae52992ff2` | `/home`          |
-| Eagle    | storage | `1c3ad9d4-2e91-42bc-becb-72b1fde1235c` | `/eagle`, `/lus/eagle` |
-
-Do not hard-code UUIDs blindly in long-lived code; prefer resolving them at
-runtime from `/status/resources` and matching on `name`. The table above is for
-quick reference and copy-paste examples.
-
-### Compute vs. storage resources
-
-- **Compute** resources (Polaris, Crux, Aurora, ...) accept **job** operations
-  (`/compute/*`).
-- **Filesystem** operations (`/filesystem/*`) run against **storage** resources
-  (Home, Eagle) only. There is no `polaris.fs.*`; filesystem calls take a
-  *storage* resource UUID.
-
-### Path constraints (per-identity allowlist)
-
-Filesystem paths must start with an allowed root for the storage resource:
-
-- **Home:** paths must start with `/home`
-- **Eagle:** paths must start with `/eagle` or `/lus/eagle`
-
-The API also enforces a **per-identity allowlist**: you can only reach paths
-your token's identity is authorized for (e.g. your own `/home/<username>`). A
-violation returns an `Input validation error` naming the allowed roots.
-
-### Asynchronous task model
-
-All `/filesystem/*` operations are **asynchronous**: the call returns a
-**task ID**, and you poll `GET /api/v1/task/{task_id}` until the task
-completes, then read its result. `/compute/*` and `/account/*` and `/status/*`
-calls are synchronous (they return their payload directly).
-
-### Filesystem API status (implemented vs 501)
-
-Not every filesystem endpoint is implemented server-side. The OpenAPI spec
-lists `501` as a *possible* response for all of them, so the spec alone does not
-tell you which are live. Verified behavior (2026-07):
-
-| Operation | Endpoint                          | Status | Notes |
-|-----------|-----------------------------------|--------|-------|
-| ls        | `GET /filesystem/ls/{rid}`        | Working | Directory listing (async) |
-| head      | `GET /filesystem/head/{rid}`      | Working | First N **lines** |
-| view      | `GET /filesystem/view/{rid}`      | Working | `size` **bytes** from `offset` |
-| mkdir     | `POST /filesystem/mkdir/{rid}`    | Working | `parent: true` makes parents |
-| rm        | `DELETE /filesystem/rm/{rid}`     | Working | Deletes file or directory |
-| chmod     | `PUT /filesystem/chmod/{rid}`     | Working | Octal `mode` string |
-| chown     | `PUT /filesystem/chown/{rid}`     | Working | `owner` / `group` |
-| tail      | `GET /filesystem/tail/{rid}`      | **501** | Use `view` and slice instead |
-| stat      | `GET /filesystem/stat/{rid}`      | **501** | — |
-| checksum  | `GET /filesystem/checksum/{rid}`  | **501** | — |
-| upload    | `POST /filesystem/upload/{rid}`   | **501** | No direct upload; write via a job |
-| download  | `GET /filesystem/download/{rid}`  | **501** | No direct download; read via `view`/`head` |
-| cp/mv/compress/extract/symlink | (POST endpoints) | Unverified | Exist in spec; test before relying on them |
+| v1 operation | Observed outcome |
+|---|---|
+| `ls`, `head`, `view`, `mkdir`, `rm`, `chmod`, `chown` | Worked |
+| `tail`, `stat`, `checksum`, `upload`, `download` | Returned HTTP 501 |
+| `cp`, `mv`, `compress`, `extract`, `symlink` | Not verified |
 
 ## Examples
 
-### List all resources (public, no auth)
-
-=== "cURL"
-
-    ```bash
-    curl -X GET "https://api.alcf.anl.gov/api/v1/status/resources" \
-         -H "User-Agent: alcf-agent/1.0"
-    ```
-
-=== "Python"
-
-    ```python
-    import requests
-    r = requests.get("https://api.alcf.anl.gov/api/v1/status/resources")
-    r.raise_for_status()
-    for res in r.json():
-        print(res["name"], res["id"], res.get("resource_type"), res.get("current_status"))
-    ```
-
-### List a directory on Eagle (authenticated, async)
+### Discover resources (public)
 
 ```python
-import time
 import requests
-from alcf_facility_api_globus_token import get_access_token
 
-BASE = "https://api.alcf.anl.gov/api/v1"
-EAGLE = "1c3ad9d4-2e91-42bc-becb-72b1fde1235c"
-headers = {"Authorization": f"Bearer {get_access_token()}"}
-
-# 1. Kick off the async filesystem op -> returns a task id
-r = requests.get(f"{BASE}/filesystem/ls/{EAGLE}",
-                 params={"path": "/eagle/<your-project>"}, headers=headers)
-r.raise_for_status()
-task_id = r.json()["id"]          # task handle
-
-# 2. Poll the task until it finishes
-while True:
-    t = requests.get(f"{BASE}/task/{task_id}", headers=headers).json()
-    if t.get("status") in ("completed", "failed", "error"):
-        break
-    time.sleep(1)
-
-# 3. Read the result (ls entries live under result.output)
-print(t["result"]["output"])
+response = requests.get(
+    "https://api.alcf.anl.gov/api/v2/status/resources",
+    headers={"User-Agent": "alcf-agent/1.0"},
+    timeout=30,
+)
+response.raise_for_status()
+for resource in response.json():
+    print(resource["name"], resource["id"])
 ```
+
+### Submit a directory listing task (v2)
+
+```python
+import requests
+from alcf_tokens.auth import get_access_token
+
+BASE = "https://api.alcf.anl.gov/api/v2"
+EAGLE = "1c3ad9d4-2e91-42bc-becb-72b1fde1235c"
+headers = {"Authorization": f"Bearer {get_access_token('iri')}",
+           "User-Agent": "alcf-agent/1.0"}
+response = requests.post(
+    f"{BASE}/filesystem/ls/{EAGLE}",
+    json={"path": "/eagle/<project>"}, headers=headers, timeout=30,
+)
+response.raise_for_status()
+print(response.json())  # Task handle; poll /task/{task_id} for results.
+```
+
+Replace `<project>` with an authorized project. The guide's v1 `ls` example
+uses `GET` and a `path` query parameter instead.
 
 ## Common Pitfalls
 
-- **HTTP 403 `error code: 1010`** — Cloudflare bot-block from a default
-  User-Agent. Set a normal UA header. This is *not* an auth failure.
-- **Calling filesystem ops with a compute resource UUID.** `/filesystem/*` needs
-  a **storage** resource (Home/Eagle). Use the storage UUID.
-- **Paths not starting with `/home`, `/eagle`, or `/lus/eagle` are rejected**,
-  as are paths outside your identity's allowlist.
-- **`tail` returns 501.** Use `view` and slice the returned content.
-- **Forgetting the async poll.** `/filesystem/*` returns a task id, not the
-  result — you must poll `GET /task/{task_id}`.
-- **First auth run requires an interactive browser.** Cannot be automated
-  headless without pre-cached tokens (mount the tokens file into containers).
-- **`IdentityMismatchError`** — the token cache was created under a different
-  Globus identity. Delete
-  `~/.globus/app/8b84fc2d-49e9-49ea-b54d-b3a29a70cf31/alcf_facility_api_app/tokens.json`
-  and re-run `authenticate`.
+- **Mixing versions:** v2 filesystem requests are POST/JSON, not the v1 GET,
+  PUT, or DELETE forms. Use the matching version's task endpoint.
+- **HTTP 403 `error code: 1010`:** a July 2026 observation associated this
+  Cloudflare response with default `urllib` User-Agent strings. Try an
+  application-specific User-Agent; other 403 responses may have other causes.
+- **Wrong UUID or path:** use a storage resource and an authorized path for
+  filesystem requests, not a compute UUID.
+- **`IdentityMismatchError`:** check which application owns the token cache
+  before replacing credentials. The guide lists separate `alcf_tokens` and
+  legacy helper caches; follow the token skill's troubleshooting and obtain
+  user approval before removing a cache.
+- **Uncertain operation support:** distinguish documented request shapes from
+  dated v1 observations; verify the target version before relying on an
+  endpoint.
 
 ## See Also
 
-- `job-submission.md` -- Submitting, listing, and cancelling PBS jobs via the IRI API
-- `output-retrieval.md` -- Reading job stdout/stderr after completion
-- ALCF IRI API docs: <https://docs.alcf.anl.gov/services/iri-api/>
-- OpenAPI spec: <https://api.alcf.anl.gov/openapi.json>
-- `alcf-tokens` skill (`../software-alcf-tokens/SKILL.md`) — centralized ALCF token
-  CLI, the Option A auth path: <https://github.com/argonne-lcf/alcf-tokens>
+- [IRI job submission](../iri-job-submission/SKILL.md) — PBS job operations
+- [IRI output retrieval](../iri-output-retrieval/SKILL.md) — read job output
+- [ALCF IRI API guide](https://docs.alcf.anl.gov/services/iri-api/)
+- [alcf-tokens skill](../software-alcf-tokens/SKILL.md)

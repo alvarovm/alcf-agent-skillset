@@ -15,12 +15,12 @@ tags:
   - inference
 description: >
   The `alcf-tokens` package (PyPI): a centralized CLI + Python API that mints
-  and auto-refreshes Globus tokens for four ALCF services — inference, iri,
-  globus-compute, and globus-transfer — from a single browser login. Covers the
+  and auto-refreshes Globus tokens for ALCF services — including Inference, IRI,
+  Globus Compute, and Globus Transfer — from a single browser login. Covers the
   CLI commands, the `alcf_tokens.auth` authorizer functions, transfer-collection
   authorization, the token cache location, and the dependency-free shell script.
   Load whenever you need a token or authorizer for any ALCF service, or before
-  the IRI / Globus Compute / Globus Transfer skills.
+  the IRI / Globus Compute / Globus Transfer / Inference skills.
 last_verified: "2026-09"
 alcf_docs_url: "https://github.com/argonne-lcf/alcf-tokens"
 ---
@@ -28,15 +28,17 @@ alcf_docs_url: "https://github.com/argonne-lcf/alcf-tokens"
 # alcf-tokens — one login for ALCF services
 
 [`alcf-tokens`](https://github.com/argonne-lcf/alcf-tokens) (on PyPI) is the
-centralized ALCF client for obtaining Globus access tokens. One `alcf-tokens
-login` covers every ALCF service that authenticates with Globus, and the Python
+centralized ALCF client for obtaining Globus access tokens. A single browser
+login can cover the services supported by the installed package, and the Python
 API hands your script a ready-made authorizer that refreshes the stored token as
 needed — so you never hand-roll a `NativeAppAuthClient` OAuth flow per service.
 
 ## Purpose
 
 This is the auth foundation shared by the IRI, Globus Compute, Globus Transfer,
-and Inference skills. Load it when you need to:
+and Inference skills, and can also cover services returned by
+`alcf-tokens list-services`, such as Globus Flows when supported by the installed
+package. Load it when you need to:
 
 - get a Bearer token for the IRI or Inference REST APIs, or
 - get a `globus_sdk` / `globus_compute_sdk` authorizer for Transfer or Compute,
@@ -62,14 +64,30 @@ authorizer call in any environment on that machine picks them up non-interactive
 
 ## Key Facts
 
-- **Four services:** `inference`, `iri`, `globus-compute`, `globus-transfer`.
-  `alcf-tokens list-services` prints the live list.
+- **Service list:** `alcf-tokens list-services` prints the live services supported
+  by the installed package. The list can include `inference`, `iri`,
+  `globus-compute`, `globus-transfer`, and `globus-flows`, but treat it as
+  package-version-dependent: do not maintain a hard-coded service count or list
+  in an agent script.
 
 - **Install:** `pip install alcf-tokens` (or `uv pip install alcf-tokens`). For a
   throwaway invocation, `uvx alcf-tokens --help` needs no venv.
 
-- **Login once, all services:** `alcf-tokens login`. Re-auth a single service
-  with `alcf-tokens login <service>`.
+- **Service-specific login:** `alcf-tokens login inference` requests the Inference
+  service scopes only. `alcf-tokens login <service>` re-authenticates another
+  supported service without assuming it shares scopes with Inference.
+
+- **Broader login:** `alcf-tokens login` requests the package's supported-service
+  set. Use `alcf-tokens list-services` to discover the names before relying on a
+  service-specific scope. A service absent from that live list is not supported
+  by the installed package, even if older documentation mentions it.
+
+- **Token lifetime and reauthentication:** Inference access tokens are valid for
+  48 hours and are refreshed automatically by `get-token` or `get_access_token`
+  when expired. An internal policy requires reauthentication every 30 days; if
+  permission is denied, log out at <https://app.globus.org/logout> and run
+  `alcf-tokens login inference` again (or `alcf-tokens login` for the broader
+  supported-service set).
 
 - **Shared token cache (per-user, not per-venv):**
   `~/.globus/app/7f3e61f5-e0de-4e8f-9150-0a62c65dda63/alcf_tokens/tokens.json`
@@ -121,8 +139,8 @@ authorizer call in any environment on that machine picks them up non-interactive
 
 ```bash
 pip install alcf-tokens
-alcf-tokens login                     # all services, one browser flow
-alcf-tokens list-services             # inference, iri, globus-compute, globus-transfer
+alcf-tokens login                     # broader service set, one browser flow
+alcf-tokens list-services             # live services supported by this package
 alcf-tokens test-token iri            # -> {"ready": true, "error": null}
 ```
 
@@ -137,6 +155,44 @@ headers = {
 ```
 
 Shell equivalent: `access_token=$(alcf-tokens get-token iri)`.
+
+### Inference — a bearer token
+
+```python
+from alcf_tokens.auth import get_access_token
+
+access_token = get_access_token("inference")
+headers = {
+    "Authorization": f"Bearer {access_token}",
+    "Content-Type": "application/json",
+}
+```
+
+Shell equivalent: `access_token=$(alcf-tokens get-token inference)`.
+
+Before the first request, authenticate for this scope explicitly:
+
+```bash
+alcf-tokens login inference
+alcf-tokens test-token inference
+```
+
+Batch Inference and image-segmentation workflows that stage files or folders
+through Globus must authorize every input/output collection in the same login:
+
+```bash
+alcf-tokens login inference \
+    --authorize-transfer eagle \
+    --authorize-transfer 96c7390b-a3e8-4dd4-a327-1af7d143283e:https
+```
+
+For batch jobs and dataset staging, an active ALCF account must be linked to the
+Globus identity. Re-running login with a different collection set re-consents
+with the wider set, so include every collection needed by the workflow.
+
+Use the live cluster base URLs and model IDs from the Inference service's
+`list-endpoints` or `/models` calls instead of maintaining a hard-coded model
+table.
 
 ### Globus Compute — an authorizer-backed Client
 
@@ -186,10 +242,16 @@ For direct HTTPS on a collection, authorize `<collection>:https` at login and us
   `get_access_token`; the Globus SDKs want an **authorizer** from
   `get_service_authorizer` / `get_transfer_authorizer`. Mixing them is the most
   common integration error.
+- **Inference authentication or identity mismatch:** run
+  `alcf-tokens login inference` when no valid Inference token is available or
+  permission is denied. If a Globus identity change produced
+  `IdentityMismatchError`, remove the cached tokens with
+  `alcf-tokens clear-tokens` and log in again.
 
 ## See Also
 
 - `../iri-api-fundamentals/SKILL.md` — IRI API auth (uses `get_access_token("iri")`)
+- `../ai-tools-alcf-inference-service/SKILL.md` — Inference API auth and endpoint discovery
 - `../storage-globus-data-transfer/SKILL.md` — Globus Transfer (uses `get_transfer_authorizer`)
 - `../jobs-globus-compute-multiuser-endpoints/SKILL.md` — Globus Compute (uses
   `get_service_authorizer("globus-compute")`)

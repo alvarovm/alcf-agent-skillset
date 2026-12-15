@@ -112,12 +112,8 @@ uv run ./skills/jobs-alcf-remote-bash/remote_bash.py \
   "<bash command>"
 ```
 
-Endpoint IDs are hardcoded in the script (`EP_MAP`):
-
-| name    | uuid                                       |
-|---------|--------------------------------------------|
-| polaris | 9a947ba5-f537-4681-acf3-cc66485aadec       |
-| crux    | d01d0c83-e570-4977-9170-1b8f2316e7c6       |
+The script's `EP_MAP` maps `polaris` and `crux` to the facility UUIDs listed
+in the [multiuser endpoints skill](../jobs-globus-compute-multiuser-endpoints/SKILL.md#key-facts).
 
 ## What it returns
 
