@@ -40,19 +40,20 @@ System overview for agents planning work on Polaris. Provides hardware specs, qu
   - `/local/scratch` — local NVMe, per-job only, wiped between jobs.
 - Proxy (required on compute nodes): `http://proxy.alcf.anl.gov:3128`.
 - Module system: `module use /soft/modulefiles` to access additional software.
-- Queue definitions:
+- Queue definitions from the [Polaris running-jobs guide](https://docs.alcf.anl.gov/polaris/running-jobs/). Queue policies can change; check `qstat -Qf <queue>` before submitting.
 
 | Queue | Nodes | Walltime | Notes |
 |-------|-------|----------|-------|
-| debug | 1-2 | 5min-1hr | Max 1 job/user |
-| debug-scaling | 1-10 | 5min-1hr | Max 1 job/user |
-| prod (routes to small/medium/large) | 10-496 | 5min-24hr | small: 10-24/3h, medium: 25-99/6h, large: 100-496/24h |
-| preemptable | 1-10 | 5min-72hr | Can be killed without warning by demand queue; use `-r y` for rerunnable |
-| capacity | 1-4 | 5min-7d | Max 32 nodes total, max 2 queued, max 1 running |
+| debug | 1-2 | 5min-1hr | Up to 24 nodes used by this queue, including 8 exclusive nodes |
+| debug-scaling | 1-10 | 5min-1hr | Max 1 job running/accruing/queued per user |
+| prod (routing) | 10-496 | 5min-24hr | Routes to small, medium, large and corresponding backfill queues; execution-queue walltime limits differ |
+| preemptable | 1-10 | 5min-72hr | Can be killed without warning by demand jobs; max 20 jobs running/accruing/queued per project; use `-r y` for rerunnable jobs |
+| demand | 1-56 | 5min-1hr | By request only; max 100 jobs running/accruing/queued per project |
+| capacity | 1-4 | 5min-7d | Max 32 nodes across all jobs; max 2 queued or running and 1 running per user |
 
-- Global limits: 10 jobs running/accruing per project, 100 queued.
-- Recommended max job size: 476-486 nodes (larger may queue indefinitely due to downed nodes).
-- GPU builds require a compute node allocation — no GPUs on login nodes.
+- Production execution queues have per-project limits of 10 jobs running/accruing and 100 queued; other queues have their own limits.
+- The guide's recommendation to request at most 476-486 nodes dates to January 2023; check current availability rather than treating it as a fixed limit.
+- Run GPU workloads on compute nodes; login nodes have no GPUs.
 
 ## Examples
 
@@ -77,10 +78,10 @@ module load conda
 
 ## Common Pitfalls
 
-- No GPUs on login nodes — GPU builds must use compute allocation.
+- No GPUs on login nodes — run and test GPU workloads in a compute allocation.
 - Eagle filesystem is NOT backed up — archive critical data yourself.
 - Preemptable queue jobs can be killed instantly without warning.
-- Avoid requesting >486 nodes — may queue indefinitely.
+- Large jobs can wait for enough available nodes; check current availability rather than relying on an old maximum-job-size recommendation.
 - Login nodes are shared — no compute-intensive preprocessing.
 - `/local/scratch` is wiped between jobs — do not rely on it for persistence.
 

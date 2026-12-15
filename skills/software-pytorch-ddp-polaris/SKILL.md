@@ -13,11 +13,11 @@ tags:
   - gpu
 description: >
   How to run multi-node PyTorch DDP training on Polaris using Apptainer containers
-  with NCCL over Slingshot-11. Covers container strategy (no MPICH needed), torchrun
+  with NCCL over Slingshot-11. Covers an NCCL container strategy, torchrun
   launch pattern, NCCL configuration, and AWS OFI NCCL plugin setup. Load when
   setting up distributed PyTorch training on Polaris.
 last_verified: "2026-04"
-alcf_docs_url: "https://docs.alcf.anl.gov/polaris/data-science-workflows/frameworks/pytorch/"
+alcf_docs_url: "https://docs.alcf.anl.gov/polaris/data-science/frameworks/pytorch/"
 ---
 
 ## Purpose
@@ -34,18 +34,18 @@ Run multi-node distributed PyTorch training on Polaris using containers with NCC
 
 ### Container Strategy (DIFFERENT from MPI container approach)
 
-PyTorch DDP does NOT use MPICH inside the container. The architecture is fundamentally different from MPI-based container workloads:
+This example uses the NCCL backend and does not rely on container MPICH for distributed communication; host `mpiexec` launches one `torchrun` per node. This is one strategy, not a rule for every PyTorch workload: the Polaris guide also describes other distributed backends, including MPI.
 
-- **No MPICH in the container.** Host `mpiexec` handles process launching only.
-- **Container only needs PyTorch + torchrun.** No MPI libraries required.
-- **Host `mpiexec` wraps `torchrun`** — one `torchrun` per node, each spawning 4 GPU workers.
+- **Container:** PyTorch, `torchrun`, and the application's dependencies.
+- **Host launcher:** `mpiexec` wraps one `torchrun` per node; each starts 4 GPU workers in this example.
+- **Other MPI-based workloads:** check their separate MPI and ABI requirements.
 
 | Component | Location | Reason |
 |-----------|----------|--------|
 | PyTorch + torchrun | Container | Training framework |
 | Training script | Container (baked in or bind-mount) | Workload |
 | mpiexec | Host | Process launcher |
-| Cray MPICH ABI | Host | Slingshot driver |
+| Cray MPICH ABI | Host | Module used by this launcher configuration |
 | AWS OFI NCCL plugin | Host (bind-mount) | NCCL transport for Slingshot-11 |
 | hwloc | Host (bind-mount) | Topology detection |
 
@@ -65,7 +65,7 @@ WORKDIR /workspace
 CMD ["/bin/bash"]
 ```
 
-Note: PyTorch 2.5.1 for CUDA 12.4 works on Polaris (CUDA 12.6 driver). Forward compatible.
+This image and PyTorch version are historical examples, not current host-driver requirements. The Polaris system update log records a CUDA 13.0 driver after the 2026-08 upgrade; check the current driver, image compatibility, and installed modules before building or running. The Polaris guide also documents a preinstalled PyTorch environment as an alternative to building this image.
 
 ### Launch Pattern — CRITICAL (get -ppn right!)
 
@@ -96,7 +96,9 @@ Key differences from MPI launch:
 - **`-n ${NNODES}`** — Total mpiexec ranks = number of nodes, NOT number of GPUs.
 - **`--depth` and `--cpu-bind depth`** — CPU affinity for GPU workers.
 
-### NCCL Configuration for Slingshot-11 (ALL required)
+### NCCL Configuration for Slingshot-11 (example)
+
+These settings were used with the container recipe below. The Polaris NCCL guide presents the plugin settings as a performance configuration, not a universal requirement; check the current guide and validate your application's behavior.
 
 ```bash
 export APPTAINERENV_LD_PRELOAD="/ofi-nccl/libnccl-net.so"
@@ -109,9 +111,16 @@ export APPTAINERENV_FI_MR_CACHE_MONITOR=userfaultfd
 export APPTAINERENV_FI_CXI_DEFAULT_CQ_SIZE=131072
 ```
 
-**Critical:** `LD_PRELOAD` is MANDATORY for the NCCL plugin. `LD_LIBRARY_PATH` alone is NOT sufficient. NCCL will not auto-discover the plugin — you must preload it.
+This container recipe preloads the plugin because that was needed in its tested setup; do not assume preload is required for every NCCL installation. The Polaris NCCL guide instead lists a library-path setup. It also warns that the AWS plugin can hang or time out for some applications, such as Megatron-DeepSpeed. If that occurs, follow the guide's advice to unset its NCCL settings and disable this recipe's explicit preload before retrying. In this Apptainer recipe, remove both the `APPTAINERENV_` assignments and any corresponding host variables, and check the image's own environment:
 
-### LD_LIBRARY_PATH (must include hwloc!)
+```bash
+unset APPTAINERENV_LD_PRELOAD APPTAINERENV_NCCL_NET_GDR_LEVEL APPTAINERENV_NCCL_CROSS_NIC APPTAINERENV_NCCL_COLLNET_ENABLE APPTAINERENV_NCCL_NET
+unset NCCL_NET_GDR_LEVEL NCCL_CROSS_NIC NCCL_COLLNET_ENABLE NCCL_NET
+```
+
+Remove those assignments from the job script as well, or it will restore them. Verify the transport selected by the application; the library path alone does not establish that the plugin is disabled.
+
+### LD_LIBRARY_PATH for this recipe
 
 ```bash
 export APPTAINERENV_LD_LIBRARY_PATH="${CRAY_LD_LIBRARY_PATH}:${LD_LIBRARY_PATH}:/opt/cray/pe/pals/1.2.12/lib:/host/usr/lib64:/ofi-nccl:/soft/libraries/hwloc/lib"
@@ -119,7 +128,7 @@ export APPTAINERENV_LD_LIBRARY_PATH="${CRAY_LD_LIBRARY_PATH}:${LD_LIBRARY_PATH}:
 
 ### OFI NCCL Plugin Location
 
-The AWS OFI NCCL plugin is at: `/soft/libraries/aws-ofi-nccl/v1.9.1-aws/lib`
+The Polaris NCCL guide lists `/soft/libraries/aws-ofi-nccl/v1.9.1-aws/lib` for its example. Check that the path is available and appropriate for the active host software:
 
 Set this as:
 ```bash
@@ -128,7 +137,7 @@ OFI_NCCL_LIB=/soft/libraries/aws-ofi-nccl/v1.9.1-aws/lib
 
 ### Bind Mounts (additional vs MPI containers)
 
-In addition to the standard bind mounts (`/opt`, `/var/run/palsd/`, `/usr/lib64:/host/usr/lib64`), PyTorch DDP requires:
+In addition to the binds used by the MPI container example (`/opt`, `/var/run/palsd/`, `/usr/lib64:/host/usr/lib64`), this recipe uses:
 
 - `-B /soft` — ALCF software stack including hwloc
 - `-B ${OFI_NCCL_LIB}:/ofi-nccl` — AWS OFI NCCL plugin for Slingshot
@@ -144,7 +153,9 @@ module load spack-pe-base apptainer cray-mpich-abi
 
 ## Examples
 
-### Minimal DDP Training Script (train_ddp.py)
+### DDP Training Script Outline (`train_ddp.py`)
+
+This outline is not standalone: supply `MyModel`, `MyDataset`, and the training step before using it.
 
 ```python
 import os, time, socket, torch, torch.distributed as dist
@@ -180,11 +191,14 @@ if __name__ == "__main__":
     train()
 ```
 
-### Complete PBS Job Script
+### PBS Job Script Template
+
+Provide a real application at `/workspace/train_ddp.py`, replace the project and image paths, and verify the host library paths and CPU binding before submission. The container guide's multi-node example uses `place=scatter`.
 
 ```bash
 #!/bin/bash -l
 #PBS -l select=2:system=polaris
+#PBS -l place=scatter
 #PBS -l walltime=00:30:00
 #PBS -l filesystems=home:eagle
 #PBS -q debug
@@ -200,7 +214,7 @@ export APPTAINER_TMPDIR=/local/scratch/apptainer-tmpdir
 export APPTAINER_CACHEDIR=/local/scratch/apptainer-cachedir
 mkdir -p $APPTAINER_TMPDIR $APPTAINER_CACHEDIR
 
-# --- Proxy (needed for any network access) ---
+# --- Proxy (needed for internet access from compute nodes) ---
 export HTTP_PROXY=http://proxy.alcf.anl.gov:3128
 export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128
 export http_proxy=http://proxy.alcf.anl.gov:3128
@@ -249,25 +263,18 @@ mpiexec \
         /workspace/train_ddp.py
 ```
 
-### Expected Output
+### Verification
 
-```
-=== Toy DDP Transformer ===
-World size : 8
-Device     : NVIDIA A100-SXM4-40GB
-Tokens/sec : ~383K (2 nodes, 8 GPUs)
-Tokens/sec/GPU : ~47.9K
-Near-linear scaling observed.
-```
+For the two-node example, check that the completed application reports eight workers across two hosts and one GPU per worker. Output and performance depend on the training application; the outline above does not produce a benchmark.
 
 ## Common Pitfalls
 
-- **`NCCL WARN Error: network AWS Libfabric not found`** — `LD_PRELOAD` not set. Must preload `/ofi-nccl/libnccl-net.so`.
+- **`NCCL WARN Error: network AWS Libfabric not found`** — check the selected network, plugin bind and library paths. This recipe used a preload; check plugin discovery for your installation rather than assuming a single cause.
 - **`libhwloc.so.0: cannot open`** — Missing `-B /soft` bind mount and `/soft/libraries/hwloc/lib` in `LD_LIBRARY_PATH`.
 - **Rank mismatch / duplicate ranks** — Using `-ppn 4` with mpiexec (WRONG). Use `-ppn 1` — one torchrun per node spawns 4 workers internally. `-n 8 -ppn 4` creates 8x4=32 ranks!
 - **Hangs at `init_process_group`** — NCCL cannot communicate. Check `NCCL_DEBUG=INFO`, verify `-B /opt`.
 - **`duration` is seconds in IRI API** (not minutes).
-- **Debug queue:** max 1 job, need 30-60s buffer between sequential submits.
+- **Debug queue submission rejected:** check the current per-user and queue limits with `qstat -Qf debug` and inspect existing jobs before retrying.
 
 ## See Also
 
@@ -275,4 +282,4 @@ Near-linear scaling observed.
 - `../containers-polaris-container-build/SKILL.md` — Container building basics
 - `../iri-job-submission/SKILL.md` — Submitting via IRI API
 - `../systems-polaris-overview/SKILL.md` — Polaris system overview
-- https://docs.alcf.anl.gov/polaris/data-science-workflows/frameworks/pytorch/
+- https://docs.alcf.anl.gov/polaris/data-science/frameworks/pytorch/

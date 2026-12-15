@@ -20,13 +20,12 @@ alcf_docs_url: "https://docs.alcf.anl.gov/polaris/containers/"
 
 ## Purpose
 
-Runtime configuration for executing containerized MPI+GPU workloads on Polaris using Apptainer with Cray MPICH ABI override. Every flag and environment variable documented here was discovered through iterative debugging.
+Runtime configuration for executing containerized MPI+GPU workloads on Polaris using Apptainer with Cray MPICH ABI override. The example combines the Polaris guide's launch pattern with workarounds observed for one application configuration; validate those additions for your image and current host software.
 
 ## Prerequisites
 
-- Container image built per `polaris-container-build.md`.
-- SIF file on Polaris.
-- Active job allocation.
+- An MPI-compatible SIF file accessible on Polaris; see `../containers-polaris-container-build/SKILL.md` for one build workflow.
+- An active compute-node allocation: Polaris supports container build and execution only on compute nodes. The guide's interactive allocation example requests `singularity_fakeroot=true` for `--fakeroot`; follow the current allocation instructions for your job.
 
 ## Key Facts
 
@@ -37,9 +36,9 @@ module use /soft/modulefiles
 module load spack-pe-base apptainer cray-mpich-abi
 ```
 
-`spack-pe-base` must come first. Lmod will say "cray-mpich -> cray-mpich-abi" -- this is expected.
+`spack-pe-base` must come first. Lmod may report a switch from `cray-mpich` to `cray-mpich-abi`.
 
-LD_LIBRARY_PATH assembly:
+Example `LD_LIBRARY_PATH` assembly for the bind mounts below. The PALS path is version-specific; check the current host installation. The guide's baseline omits `/host/usr/lib64`, which is an additional workaround for a missing host library:
 
 ```bash
 export APPTAINERENV_LD_LIBRARY_PATH="\
@@ -49,50 +48,40 @@ $LD_LIBRARY_PATH:\
 /host/usr/lib64"
 ```
 
-CMA (Cross-Memory Attach) fix -- CRITICAL:
+CMA (Cross-Memory Attach) workaround: if collectives report "CMA does not have sufficient permission", the following setting resolved that error in the example configuration:
 
 ```bash
 export APPTAINERENV_MPICH_SMP_SINGLE_COPY_MODE=NONE
 ```
 
-Without this, MPI collectives (`MPI_Reduce`, `MPI_Allreduce`, `MPI_Bcast`) crash with "CMA does not have sufficient permission". `FI_CXI_DISABLE_CMA=1` and `MPICH_SHM_DISABLE_CMA=1` do NOT work.
+In that configuration, `FI_CXI_DISABLE_CMA=1` and `MPICH_SHM_DISABLE_CMA=1` did not resolve the error. Test collectives for the actual workload; this workaround is not established as necessary for every container.
 
-MPICH ABI compatibility chain:
-
-```
-Container MPICH 4.1.2 (ch4:ofi)
-    | ABI override at runtime
-Cray MPICH 9.0.1 (ANL MPICH base 4.1.2)
-    |
-HPE Cray Slingshot (libfabric + libcxi)
-    |
-Physical HSN
-```
+The host ABI override must be compatible with the MPI used to build the application. The build skill records the historical example versions; verify the active host and image combination rather than assuming those versions remain current.
 
 Bind mount table:
 
-| Bind Mount | What's Inside | Why Needed |
-|------------|---------------|------------|
-| `-B /opt` | Cray PE, libfabric, MPICH, CUDA | Host MPI and fabric runtime |
-| `-B /var/run/palsd/` | PALS daemon Unix socket | MPI job launcher |
-| `-B /usr/lib64:/host/usr/lib64` | libcxi.so.1 | Cray Slingshot fabric library |
-| `-B $HOME:$HOME` | User's home directory | Output files, SIF, run dir |
+| Bind Mount | Use in this example |
+|------------|---------------------|
+| `-B /opt` | Expose host Cray libraries; this hides the image's `/opt` |
+| `-B /var/run/palsd/` | Expose the PALS daemon socket |
+| `-B /usr/lib64:/host/usr/lib64` | Additional workaround when the host `libcxi.so.1` is missing in the container; add the destination to the container library path |
+| `-B $HOME:$HOME` | Explicitly expose the home directory used for this example's run files |
 
-Note: `/usr/lib64` mounted to `/host/usr/lib64` to avoid overwriting container's own `/usr/lib64`.
+The `/host/usr/lib64` destination avoids replacing the container's own `/usr/lib64`. Other images and workloads may not need these extra binds.
 
-Critical apptainer exec flags:
+Apptainer exec flags used below:
 
-| Flag | Why |
+| Flag | Use |
 |------|-----|
-| `--fakeroot` | Required for apptainer exec in this config |
-| `--nv` | Expose NVIDIA GPU and CUDA to container |
-| `--writable-tmpfs` | App cache writes fail without this |
-| `-B /opt` | Bind-mounts host Cray libs |
-| `--pwd $RUNDIR` | Use clean writable dir to avoid stale configs |
+| `--fakeroot` | Used in the guide's Polaris execution example |
+| `--nv` | Expose NVIDIA GPUs and CUDA to GPU workloads |
+| `--writable-tmpfs` | Optional workaround when the application must write to the container filesystem |
+| `-B /opt` | Bind-mount host Cray libraries for this MPI setup |
+| `--pwd $RUNDIR` | Optional choice of a clean writable working directory |
 
 ## Examples
 
-Complete job script template:
+Run this example inside an existing allocation, or adapt it into a PBS job script with the resource directives shown in the Polaris guide. It assumes `PBS_NODEFILE` is set and the SIF, application, and shared run directory exist. The proxy is only needed for internet access. Check that the PALS path exists and adjust ranks per node for the workload:
 
 ```bash
 #!/bin/bash -l
@@ -131,7 +120,7 @@ mpiexec -n $RANKS -ppn $RANKS_PER_NODE --hostfile $PBS_NODEFILE \
     my-app --my-args
 ```
 
-Verification with mpi_hello:
+Verification with `mpi_hello` from the build example: run this in the same shell or job script after the variables above have been set. It can replace the application launch for a diagnostic run:
 
 ```bash
 echo "=== mpi_hello verification ==="
@@ -152,9 +141,9 @@ MPI rank 4 of 8 on x3210c0s37b1n0
 ...
 ```
 
-Two distinct hostnames confirms cross-node MPI. Same hostname = broken multi-node (likely MPICH version mismatch).
+Two distinct hostnames show that ranks ran on different nodes; they do not prove which fabric was used or that collectives work. If only one hostname appears when multiple nodes were expected, first check the allocation, hostfile, and rank placement.
 
-IMPORTANT: `mpi_hello` passing does NOT guarantee collectives work. You need an `MPI_Reduce` test to confirm the CMA fix is working.
+A successful `mpi_hello` does not test collectives. Also run a representative multi-rank `MPI_Reduce` test, including same-node ranks, to check whether the CMA workaround addresses the observed error.
 
 ## Common Pitfalls
 
@@ -162,12 +151,12 @@ IMPORTANT: `mpi_hello` passing does NOT guarantee collectives work. You need an 
 - `executable not found in $PATH`: container `/opt` was bind-overwritten. Install to `/usr/local`.
 - `libcuda.so.1: cannot open`: add `--nv` flag.
 - `libcxi.so.1: cannot open`: add `-B /usr/lib64:/host/usr/lib64` and `/host/usr/lib64` to LD_LIBRARY_PATH.
-- `read-only file system`: add `--writable-tmpfs`.
-- `CMA does not have sufficient permission`: set `APPTAINERENV_MPICH_SMP_SINGLE_COPY_MODE=NONE`.
-- MPI collective crash (`MPI_Reduce`): MPICH version mismatch, rebuild container with 4.1.2.
+- `read-only file system`: check the write location; use a writable bind or consider `--writable-tmpfs` if the application needs container filesystem writes.
+- `CMA does not have sufficient permission`: try `APPTAINERENV_MPICH_SMP_SINGLE_COPY_MODE=NONE` and verify with a collective test.
+- MPI collective crash (`MPI_Reduce`): investigate the error, rank placement, CMA settings, and MPI ABI compatibility before rebuilding; a version mismatch is only one possible cause.
 
 ## See Also
 
-- `polaris-container-build.md` — Building containers for Polaris
+- `../containers-polaris-container-build/SKILL.md` — Building containers for Polaris
 - `../software-pytorch-ddp-polaris/SKILL.md` — PyTorch DDP (uses different container strategy)
 - `../iri-job-submission/SKILL.md` — Submitting jobs via IRI API

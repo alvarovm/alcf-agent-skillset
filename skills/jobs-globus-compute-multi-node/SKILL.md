@@ -38,17 +38,20 @@ covers what you need to add or know once a workload outgrows a single node.
   `nodes_per_block` nodes for `walltime` and runs many `gce.submit()`
   tasks concurrently. Only the first submit after idle teardown pays
   queue wait.
-- **`max_blocks: 1` (default) serializes PBS jobs.** Raise `max_blocks`
-  AND `min_blocks` to run multiple PBS jobs concurrently.
-- **Polaris GPU binding is NOT exposed** through `user_endpoint_config` —
-  the facility template doesn't pass `--available-accelerators` to the
-  worker pool. Do per-worker GPU pinning inside your task function.
+- **`max_blocks: 1` (default) caps the endpoint at one queued/running PBS job.**
+  Increase `max_blocks` to permit multiple blocks; `min_blocks` sets the
+  minimum, not a requirement to raise for every workload. Queue limits and
+  available resources still control whether jobs run concurrently.
+- **Polaris GPU binding:** the ALCF guide documents
+  `available_accelerators` in `user_endpoint_config`. Check the active
+  endpoint's schema and template and verify worker GPU assignment; the
+  older configuration recorded in this skill did not expose that option.
 - **Crux has no GPUs.** GPU binding is N/A.
 
 ## Distributing workers across nodes
 
-Parsl's `PBSProProvider` always renders `select=N:ncpus=1:system=<machine>`
-in the submit script. Those small `ncpus=1` chunks are free to pack onto a
+In the previously tested endpoint configuration, the submit script used
+`select=N:ncpus=1:system=<machine>`. Those small `ncpus=1` chunks can pack onto a
 single physical host, so `$PBS_NODEFILE` ends up with duplicate hostnames,
 the worker pool's `sort -u $PBS_NODEFILE` collapses to one line, and
 `mpiexec -n WORKERCOUNT --hostfile $HOSTFILE ...` launches every worker on
@@ -61,23 +64,24 @@ histogram with a single hostname.
 `scheduler_options`. PBS then honors the node count regardless of the
 small chunk size.
 
-Working config (Polaris or Crux — swap the endpoint UUID):
+Example config (Polaris or Crux — choose the corresponding endpoint UUID):
 
 ```python
 config = {
-    "account":          "datascience",
+    "account":          "<project>",
     "queue":            "debug",
     "nodes_per_block":  2,
     "max_workers_per_node": 4,
     "walltime":         "0:30:00",
     "launcher_type":    "MpiExecLauncher",
-    "scheduler_options": "#PBS -l filesystems=home:eagle\n#PBS -l place=scatter",
+    "scheduler_options": "#PBS -l filesystems=home\n#PBS -l place=scatter",
 }
 ```
 
-Verified end-to-end with a 30-task fan-out (8 workers across 2 nodes) on
-both Polaris and Crux — both nodes appear in `$PBS_NODEFILE` and tasks
-split between them.
+Replace `<project>` with your allocation and add any project filesystems
+the workload needs. A similar configuration was previously tested with a
+30-task fan-out across two nodes on both systems; check the current endpoint
+and allocation before relying on that result.
 
 Notes on the `scheduler_options` value:
 
@@ -114,25 +118,27 @@ There are four distinct units of work, and none of them are 1-to-1:
 
 Runtime flow:
 
-1. First `gce.submit()` after an idle endpoint triggers a PBS submit. You
-   pay queue wait once.
-2. Workers come up, register with the interchange, start pulling tasks.
-   Concurrency = `nodes_per_block × max_workers_per_node`, capped by
-   pending task count.
-3. Subsequent submits reuse the same block — no new PBS submission — as
-   long as they arrive while the block is alive.
-4. When the task queue empties, an idle timer starts (`max_idletime`,
-   default 240s). A task arriving before the timer expires reuses the
-   block; otherwise the worker pool shuts down and the PBS job exits.
-5. The next submit after shutdown triggers a fresh PBS submission.
+With the documented defaults (`min_blocks: 0`, `max_blocks: 1`):
+
+1. A `gce.submit()` when no block is available can trigger a PBS submit and
+   incur queue wait.
+2. Workers register and pull tasks. The configured per-block worker limit
+   is `nodes_per_block × max_workers_per_node`; actual concurrency also
+   depends on placement, resources, and pending tasks.
+3. Submits can reuse a live block. Idle blocks may shut down after
+   `max_idletime` (default 240s), so later work may require a new PBS job.
+4. Increasing the block limits or maintaining a nonzero minimum changes
+   this lifecycle; inspect the active endpoint configuration.
 
 Practical consequences:
 
-- **A 30-task fan-out is one PBS job's queue cost**, not 30. Stop sizing
-  client timeouts as if every submit re-queues.
-- **`max_blocks: 1` (default) means strict serial PBS jobs.** For
-  concurrent jobs (e.g. one GPU, one CPU-only) raise both `max_blocks`
-  AND `min_blocks`.
+- **Tasks can share a PBS job.** A 30-task fan-out can run in one block
+  while it stays alive; additional blocks, shutdowns, or retries can result
+  in more PBS submissions.
+- **`max_blocks: 1` (default) limits the endpoint to one block at a time.**
+  Increase it to allow multiple queued/running blocks; choose `min_blocks`
+  separately when a nonzero minimum is desired. This does not guarantee
+  concurrent execution or assign different resources to different tasks.
 - **`max_idletime` is a knob, not a cost.** Lower for spiky workloads,
   raise for chatty interactive sessions where queue wait dominates.
 - **A "stuck" `gce.submit()` is almost always queue wait for the first
@@ -140,13 +146,18 @@ Practical consequences:
 
 ## GPU binding caveats
 
-- **Polaris (NVIDIA A100):** the facility endpoint's template does NOT
-  pass `--available-accelerators` to the process_worker_pool launcher, so
-  per-worker GPU binding is not exposed through `user_endpoint_config`.
-  Workers see all of a node's GPUs through CUDA, but Parsl/Globus Compute
-  cannot pin one GPU per worker for you. If you need strict binding, do
-  it inside your task function — e.g. set `CUDA_VISIBLE_DEVICES` from
-  `os.environ["PARSL_WORKER_RANK"]` or set up MPS/cgroups yourself.
+- **Polaris (NVIDIA A100):** the [ALCF guide](https://docs.alcf.anl.gov/services/globus-compute/#using-gpus)
+  documents setting `available_accelerators` to `4` and
+  `max_workers_per_node` to `4` for one GPU per worker. Add those options to
+  the Polaris `user_endpoint_config`; do not use them for Crux.
+- **Check the active endpoint:** an older tested template did not forward
+  `--available-accelerators` to the worker pool. Inspect its current schema
+  and template; accepting the key alone does not establish that it is used.
+  Before a production run, submit enough concurrent diagnostic tasks to
+  inspect each worker's hostname and `CUDA_VISIBLE_DEVICES`, and confirm
+  distinct GPU assignment on each node. If the option is not passed through
+  or assignments overlap, do not assume isolation; consult ALCF support or
+  use a separately validated binding method.
 - **Crux (CPU-only AMD EPYC Rome):** no GPUs. GPU binding is N/A.
 
 ## Common Pitfalls

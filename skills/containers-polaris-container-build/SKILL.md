@@ -20,36 +20,36 @@ alcf_docs_url: "https://docs.alcf.anl.gov/polaris/containers/"
 
 ## Purpose
 
-Guide for building Docker containers that work with Polaris's Cray MPICH ABI hybrid mode. Containers are built locally with Docker, pushed to a registry, then pulled and converted to SIF format on Polaris with Apptainer.
+Guide for building Docker containers for a Polaris Cray MPICH ABI hybrid-mode configuration. This example builds locally with Docker, pushes to a registry, then converts the image to SIF on Polaris with Apptainer. The Polaris guide also describes building from an Apptainer recipe on a compute node and links to prebuilt images; Docker and a registry account are not required for those alternatives.
 
 ## Prerequisites
 
-- Docker installed locally.
-- Docker Hub (or other registry) account.
-- Polaris allocation.
+- For the example workflow: Docker installed locally and access to a container registry.
+- A Polaris compute-node allocation for Apptainer conversion; container build and execution are only supported on Polaris compute nodes.
+- For an interactive allocation, the Polaris guide requests `singularity_fakeroot=true`; see its allocation example before using `--fakeroot`.
 
 ## Key Facts
 
-Non-negotiable container requirements:
+The following choices apply to the previously tested configuration below, not every Polaris container. Host software and ABI requirements can change; verify the active host modules and libraries on a compute node before building or diagnosing compatibility.
 
-| Requirement | Why |
-|-------------|-----|
-| Base image: Ubuntu 24.04+ | glibc >= 2.38 required by Cray libfabric 2.2.0rc1 |
-| Install to `/usr/local` | Apptainer `-B /opt` bind-mount overwrites container's `/opt` at runtime |
-| MPICH 4.1.2 from source | Must match Cray MPICH 9.0.1 (which is ANL MPICH 4.1.2 base) |
-| `--with-device=ch4:ofi` | Required for Slingshot network; `ch4:ucx` (apt default) won't work cross-node |
-| Do NOT install `libfabric-dev` | Causes linker errors for psm2/rdmacm/ibverbs/efa providers; MPICH uses embedded OFI |
-| `-fno-lto` build flags | LTO + CUDA fatbinData symbol collision |
+| Choice | Reason in this configuration |
+|--------|------------------------------|
+| Ubuntu 24.04 base image | Supplied a sufficiently recent glibc for the then-used Cray libfabric 2.2.0rc1 |
+| Install to `/usr/local` | The runtime's `-B /opt` bind hides the container's `/opt` |
+| MPICH 4.1.2 from source | Used with Cray MPICH 9.0.1, reported at the time as based on ANL MPICH 4.1.2; verify ABI compatibility with the current host |
+| `--with-device=ch4:ofi` | Used for the example's Slingshot configuration; other MPI builds and runtime arrangements need their own validation |
+| Avoid installing `libfabric-dev` | The example used MPICH's embedded OFI and encountered provider linker errors with that package |
+| `-fno-lto` for the application | A workaround for an LTO/CUDA fatbinData symbol collision if encountered |
 
-- At time of writing: Cray MPICH 9.0.1 = ANL MPICH base 4.1.2.
-- To verify the MPICH version on Polaris, submit a probe job running:
-  ```bash
-  /opt/cray/pe/mpich/9.0.1/ofi/cray/20.0/bin/mpichversion
-  ```
+The following historical path can probe that particular MPICH installation on a compute node; it may no longer exist or be the active module. Check the current module and its installation path first:
+
+```bash
+/opt/cray/pe/mpich/9.0.1/ofi/cray/20.0/bin/mpichversion
+```
 
 ## Examples
 
-Complete working Dockerfile:
+Dockerfile for the configuration above. It installs MPICH and a diagnostic; add the application build separately:
 
 ```dockerfile
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
@@ -78,7 +78,7 @@ RUN wget -q https://www.mpich.org/static/downloads/4.1.2/mpich-4.1.2.tar.gz \
     && cd / && rm -rf /build/mpich
 
 # Build your application to /usr/local (NOT /opt)
-# Use -fno-lto for GPU apps
+# If needed for the LTO/CUDA symbol collision, build the app with -fno-lto
 
 # Add MPI diagnostic binary
 RUN printf '#include <stdio.h>\n#include <mpi.h>\n#include <limits.h>\n#include <unistd.h>\nint main(int argc, char** argv) {\n    MPI_Init(&argc, &argv);\n    int rank, size;\n    MPI_Comm_rank(MPI_COMM_WORLD, &rank);\n    MPI_Comm_size(MPI_COMM_WORLD, &size);\n    char host[HOST_NAME_MAX];\n    gethostname(host, HOST_NAME_MAX);\n    printf("MPI rank %%d of %%d on %%s\\n", rank, size, host);\n    MPI_Finalize();\n    return 0;\n}\n' > /tmp/mpi_hello.c \
@@ -88,12 +88,17 @@ RUN printf '#include <stdio.h>\n#include <mpi.h>\n#include <limits.h>\n#include 
 WORKDIR /work
 ```
 
-Pulling and converting the container on Polaris:
+After publishing the image, pull and convert it inside a Polaris compute-node allocation (replace the image and output names):
 
 ```bash
-# Set proxy (required on Polaris compute nodes)
+module use /soft/modulefiles
+module load spack-pe-base apptainer
+
+# Set proxy for internet access
 export HTTP_PROXY=http://proxy.alcf.anl.gov:3128
 export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128
+export http_proxy=http://proxy.alcf.anl.gov:3128
+export https_proxy=http://proxy.alcf.anl.gov:3128
 
 # Use local NVMe for Apptainer scratch
 export APPTAINER_TMPDIR=/local/scratch/apptainer-tmpdir
@@ -106,15 +111,15 @@ apptainer pull /home/$USER/my-app-v4.sif docker://docker.io/myuser/my-app:v4
 
 ## Common Pitfalls
 
-- glibc 2.35 (Ubuntu 22.04) too old: SIGABRT crash from Cray libfabric. Use Ubuntu 24.04+.
-- Installing `libfabric-dev` via apt: linker errors for psm2/rdmacm providers. MPICH bundles OFI internally.
-- Using apt MPICH (`ch4:ucx`): works on single node but fails cross-node. Build from source with `ch4:ofi`.
-- Installing to `/opt`: overwritten by `-B /opt` bind mount at runtime. Use `/usr/local`.
-- Docker tag caching: after pushing `:latest`, old SIF may be cached on Polaris. Always use versioned SIF filenames.
-- MPICH version mismatch (e.g., 3.4.3 vs host 4.1.2): MPI collectives crash but `mpi_hello` may still pass.
+- A glibc-related abort with host libraries: check the actual host-library requirements and image glibc. Ubuntu 22.04's glibc 2.35 was too old for the libfabric version used in the example.
+- Provider linker errors after installing `libfabric-dev`: check how MPICH was configured and which libfabric it links; the example used embedded OFI.
+- Single-node success but cross-node MPI failure: check the container MPI build, host ABI compatibility, fabric, and launch configuration; do not assume all packaged MPI builds use the same device.
+- Installing to `/opt`: hidden by the example runtime's `-B /opt` bind mount. Use `/usr/local` or adjust the bind strategy.
+- Docker tag caching: after pushing `:latest`, an old image may be cached. Prefer versioned image tags and SIF filenames.
+- Suspected MPI mismatch: check the active host and container versions and ABI compatibility; a successful `mpi_hello` alone does not validate collectives.
 
 ## See Also
 
-- `polaris-container-run.md` — Running containers on Polaris
+- `../containers-polaris-container-run/SKILL.md` — Running containers on Polaris
 - `../iri-job-submission/SKILL.md` — Submitting container jobs via IRI
 - https://docs.alcf.anl.gov/polaris/containers/ — Official container docs
